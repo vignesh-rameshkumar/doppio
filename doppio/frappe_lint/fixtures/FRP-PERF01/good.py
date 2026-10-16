@@ -21,3 +21,18 @@ def db_call_after_the_loop_is_fine():
     for i in range(10):
         total += i
     return frappe.db.get_value("AGK_Projects", None, "count(name)")
+
+
+def query_in_loop_iterable_runs_once():
+    # `for r in frappe.get_all(...)`: the iterable is evaluated ONCE, before
+    # the first iteration -- not an N+1, must not fire. (An earlier version
+    # flagged this; 3 of the reference app's 80 hits were exactly this.)
+    for r in frappe.get_all("AGK_Projects", fields=["name"], limit_page_length=0):
+        process(r.name)
+
+
+def query_in_for_else_runs_once(ids):
+    for i in ids:
+        pass
+    else:
+        frappe.get_all("AGK_Projects", limit_page_length=0)   # else runs once, after the loop

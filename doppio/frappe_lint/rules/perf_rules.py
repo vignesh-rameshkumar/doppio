@@ -2,54 +2,101 @@
 Tier 4: performance patterns that need only the AST of one file, no
 schema or cross-file index -- but still need real structural understanding
 (is this call inside a loop? does it already bound its result set?), not
-a text pattern.
+a text pattern. FRP-PERF04 is the exception: it uses the project call
+graph, because the query isn't in the loop -- it's one function call away.
 """
 from __future__ import annotations
 
 import ast
 
-from doppio.frappe_lint.engine import FrappeRule, RuleContext, rule, safe_unparse
-
-# Read-oriented / single-record calls: the classic N+1 shape is fetching
-# one record's worth of data per loop iteration instead of bulk-fetching
-# before the loop. Deliberately excludes doc.save()/doc.insert() -- saving
-# each of a batch of already-fetched docs one at a time is a normal ORM
-# bulk-update pattern, not the "raw read per iteration" this rule targets;
-# flagging it would just be noise on legitimate code.
-_PER_ITERATION_DB_CALLS = {
-    "frappe.get_doc", "frappe.db.get_value", "frappe.get_all", "frappe.get_list",
-    "frappe.db.sql", "frappe.db.exists", "frappe.db.set_value", "frappe.db.count",
-}
+from doppio.frappe_lint.engine import (
+    DB_QUERY_CALLS, FrappeRule, RuleContext, per_iteration_nodes, rule, safe_unparse,
+)
 
 _UNBOUNDED_CALL_NAMES = {
     "frappe.get_all", "frappe.get_list", "frappe.db.get_all", "frappe.db.get_list",
 }
 _LIMIT_KWARGS = {"limit_page_length", "limit", "page_length"}
 
+_LOOPS = (ast.For, ast.AsyncFor, ast.While)
+
 
 @rule(id="FRP-PERF01", severity="warn")
 class DbCallInsideLoop(FrappeRule):
-    """A DB read/write call reachable inside a for/while loop body -- runs
-    once per iteration (N+1) instead of once, bulk-fetched before the
-    loop. Doesn't flag doc.save()/doc.insert() on already-fetched
-    records -- see module docstring."""
+    """A DB read/write call written directly in a for/while loop body --
+    runs once per iteration (N+1) instead of once, bulk-fetched before the
+    loop. Doesn't flag doc.save()/doc.insert() on already-fetched records
+    (see engine.DB_QUERY_CALLS), and doesn't flag a query in the loop's
+    iterable or else clause, which run once. A query hidden inside a
+    helper the loop calls is FRP-PERF04's job."""
 
     def run(self):
         seen_ids: set[int] = set()
         for loop in ast.walk(self.ctx.tree):
-            if not isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
+            if not isinstance(loop, _LOOPS):
                 continue
-            for node in ast.walk(loop):
+            for node in per_iteration_nodes(loop):
                 if not isinstance(node, ast.Call):
                     continue
                 fn_name = safe_unparse(node.func)
-                if fn_name not in _PER_ITERATION_DB_CALLS:
+                if fn_name not in DB_QUERY_CALLS:
                     continue
                 if id(node) in seen_ids:
                     continue  # already reported via an outer loop's walk (nested loops)
                 seen_ids.add(id(node))
                 msg = (f"'{fn_name}(...)' runs a DB query on every loop iteration (N+1) -- "
                        f"fetch this in bulk before the loop instead")
+                self.findings.append(self.ctx.diag(node, msg, self.rule_id, self.default_severity))
+        return self.findings
+
+
+@rule(id="FRP-PERF04", severity="info", needs=["project"])
+class LoopCallsQueryingHelper(FrappeRule):
+    """A loop that calls a project function which itself runs a DB query
+    (directly, or through other project functions) -- the same N+1 as
+    FRP-PERF01, one call removed, so PERF01's "is there a query in the
+    loop body" check can't see it.
+
+    "May query", not "always queries": a helper with an early return is
+    flagged on its worst path. That, and a loop that's genuinely tiny, is
+    why this is info -- it points at a call worth a look, not a bug.
+
+    Known limits, all in the direction of missing a finding rather than
+    accusing a call that isn't ours:
+      - Only plain-name calls resolve (`helper(x)`). `self.method()` and
+        `obj.method()` don't -- the receiver's type is unknown.
+      - Only module-level functions, and only ones the call can be traced
+        to: defined in the same file, or imported from inside this app.
+        Names from other apps, star-imports and builtins are skipped.
+      - A function that uses a cache (a `*cache*` decorator, any `*cache*`
+        call, or a `*cache*`-named parameter -- a memo dict the caller
+        passes in) is treated as not querying.
+      - Comprehensions and generator expressions are loops too, but
+        neither this rule nor PERF01 looks inside them yet."""
+
+    def run(self):
+        project = self.ctx.project
+        if project is None:
+            return []
+        seen_ids: set[int] = set()
+        for loop in ast.walk(self.ctx.tree):
+            if not isinstance(loop, _LOOPS):
+                continue
+            for node in per_iteration_nodes(loop):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                    continue
+                if id(node) in seen_ids:
+                    continue
+                chain = project.querying_chain(project.resolve_call(self.ctx.path, node.func.id))
+                if not chain:
+                    continue
+                seen_ids.add(id(node))
+                if len(chain) == 1:
+                    how = "runs a DB query"
+                else:
+                    how = "reaches a DB query via " + " -> ".join(f"{n}()" for n in chain)
+                msg = (f"'{node.func.id}()' {how}, and is called on every loop iteration (N+1) -- "
+                       f"consider fetching what it needs in bulk before the loop")
                 self.findings.append(self.ctx.diag(node, msg, self.rule_id, self.default_severity))
         return self.findings
 

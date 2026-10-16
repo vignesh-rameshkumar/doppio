@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ast
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import get_close_matches
 
 from doppio.frappe_lint.schema import SchemaIndex
@@ -221,10 +221,94 @@ def _single_return_shape(func_node) -> str | None:
     return compute_shape(returns[0].value, {}, {})
 
 
+# Calls that run a database query. The single definition both PERF01 (a
+# query written directly in a loop) and PERF04 (a loop calling a helper
+# that runs one) are built on -- they must agree on what "a query" is, or
+# the two rules would double-report or leave a gap between them.
+# Deliberately excludes doc.save()/doc.insert(): saving each of a batch of
+# already-fetched docs one at a time is a normal ORM pattern, not the "raw
+# read per iteration" these rules target.
+DB_QUERY_CALLS = frozenset({
+    "frappe.get_doc", "frappe.db.get_value", "frappe.get_all", "frappe.get_list",
+    "frappe.db.sql", "frappe.db.exists", "frappe.db.set_value", "frappe.db.count",
+})
+
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def per_iteration_nodes(loop: ast.AST):
+    """Every node that is evaluated once PER ITERATION of a for/while loop.
+
+    Not ast.walk(loop): that also visits a for-loop's iterable
+    (`for r in frappe.get_all(...)` -- evaluated once, before the first
+    iteration) and its `else:` clause (runs once, after the last). Flagging
+    a query there as "runs on every iteration" is simply wrong; 3 of the
+    reference app's 80 PERF01 hits were exactly that. A while-loop's test,
+    by contrast, IS re-evaluated every iteration, so it's included.
+
+    A loop nested inside this one is still walked in full: its iterable is
+    evaluated once per iteration of the OUTER loop, which is the N+1 the
+    outer loop is responsible for."""
+    parts = list(loop.body)
+    if isinstance(loop, ast.While):
+        parts.append(loop.test)
+    for part in parts:
+        yield from ast.walk(part)
+
+
+def _walk_own_scope(node: ast.AST):
+    """Like ast.walk, but doesn't descend into nested function/class/lambda
+    bodies -- a query inside an inner def isn't run by merely calling the
+    outer function."""
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        n = stack.pop()
+        yield n
+        if not isinstance(n, _NESTED_SCOPES):
+            stack.extend(ast.iter_child_nodes(n))
+
+
+@dataclass
+class _FuncFacts:
+    direct: bool = False                 # runs a DB_QUERY_CALLS call itself
+    cached: bool = False                 # decorated/uses a cache -- treated as not querying
+    callees: set = field(default_factory=set)   # plain-name calls: helper(...)
+
+
+def _func_facts(node) -> _FuncFacts:
+    facts = _FuncFacts()
+    for dec in node.decorator_list:
+        if "cache" in safe_unparse(dec).lower():
+            facts.cached = True
+    # A memo handed in by the caller -- `def find(config, item, cache)` doing
+    # `if key in cache: return cache[key]` before it queries -- is a cache
+    # the caller is typically pre-filling. Found in the reference app by
+    # reading the first flagged call: the helper short-circuits on it.
+    all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+    if any("cache" in a.arg.lower() for a in all_args):
+        facts.cached = True
+    for n in _walk_own_scope(node):
+        if not isinstance(n, ast.Call):
+            continue
+        name = safe_unparse(n.func)
+        if name in DB_QUERY_CALLS:
+            facts.direct = True
+        elif "cache" in name.lower():
+            # Any call with "cache" in its name (frappe.cache(), a redis_cache
+            # wrapper, lru_cache...). Biased toward silence on purpose: a
+            # helper that merely builds a cache key gets excluded too, which
+            # can only cost a missed finding, never a false alarm.
+            facts.cached = True
+        elif isinstance(n.func, ast.Name):
+            facts.callees.add(n.func.id)
+    return facts
+
+
 class ProjectIndex:
     """Lightweight whole-project facts that need more than one file to
     compute: every cache-key shape ever deleted, every helper function that
-    builds a cache key, every hooks.py dotted path. Built once per run
+    builds a cache key, every hooks.py dotted path, and which module-level
+    functions (transitively) run a database query. Built once per run
     before rules execute, so per-file rules can ask "does *anything* in
     this project invalidate a key shaped like this?" without re-walking
     the whole tree themselves."""
@@ -235,6 +319,12 @@ class ProjectIndex:
         self.helper_key_shapes: dict[str, str] = {}
         self.hooks_dotted_paths: set[str] = set()
         self.files: list[str] = []
+        # Call graph (see _build_call_graph). Keys are (abs file path, function name).
+        self._abs_root = os.path.abspath(root)
+        self._root_pkg = os.path.basename(self._abs_root)
+        self.module_funcs: dict[str, dict[str, _FuncFacts]] = {}
+        self.file_imports: dict[str, dict[str, tuple[str, str, int]]] = {}
+        self._querying: dict[tuple[str, str], tuple[str, str] | None] = {}
 
     @classmethod
     def build(cls, root: str) -> "ProjectIndex":
@@ -283,7 +373,111 @@ class ProjectIndex:
                     if isinstance(node, ast.Constant) and isinstance(node.value, str):
                         if "." in node.value and " " not in node.value:
                             idx.hooks_dotted_paths.add(node.value)
+
+        # Pass 3: which module-level functions (transitively) run a query.
+        idx._build_call_graph(parsed)
         return idx
+
+    # --- call graph: "does calling this function run a DB query?" ---------
+    #
+    # Resolution is by the *file the call is written in*, not by a global
+    # name table: a plain-name call `helper(x)` resolves to (1) a module-level
+    # def of that name in the same file, else (2) the target of a
+    # `from <module> import helper [as alias]` in that file -- but only when
+    # the module is inside the project being linted (a relative import, or an
+    # absolute one starting with the app's own package name). Anything else
+    # -- a builtin, a star-import, `from frappe.utils import cint` while the
+    # project also happens to define its own `cint` -- is unresolved, and
+    # unresolved means "not flagged". That bias is deliberate: this rule may
+    # miss an N+1, but it must not accuse a call that isn't ours.
+    def _build_call_graph(self, parsed: dict) -> None:
+        for path, tree in parsed.items():
+            apath = os.path.abspath(path)
+            self.module_funcs[apath] = {
+                stmt.name: _func_facts(stmt)
+                for stmt in tree.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            imports: dict[str, tuple[str, str, int]] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imports[alias.asname or alias.name] = (node.module or "", alias.name, node.level)
+            self.file_imports[apath] = imports
+
+        edges: dict[tuple[str, str], set] = {}
+        for fpath, funcs in self.module_funcs.items():
+            for name, facts in funcs.items():
+                edges[(fpath, name)] = {
+                    target for callee in facts.callees
+                    if (target := self.resolve_call(fpath, callee)) is not None
+                }
+
+        # Fixed point, deterministic order. A cached function is neither a
+        # source nor a conduit: callers of it aren't flagged on its account.
+        # `witness` records one callee that made each function "querying"
+        # (None = it queries directly), so a finding can name the chain.
+        for key in sorted(edges):
+            facts = self.module_funcs[key[0]][key[1]]
+            if facts.direct and not facts.cached:
+                self._querying[key] = None
+        changed = True
+        while changed:
+            changed = False
+            for key in sorted(edges):
+                if key in self._querying or self.module_funcs[key[0]][key[1]].cached:
+                    continue
+                for callee in sorted(edges[key]):
+                    if callee in self._querying:
+                        self._querying[key] = callee
+                        changed = True
+                        break
+
+    def _module_file(self, from_file: str, module: str, level: int) -> str | None:
+        parts = [p for p in module.split(".") if p]
+        if level:
+            base = os.path.dirname(from_file)
+            for _ in range(level - 1):
+                base = os.path.dirname(base)
+        else:
+            if not parts or parts[0] != self._root_pkg:
+                return None      # another app / stdlib / third-party: not ours to follow
+            base, parts = self._abs_root, parts[1:]
+        target = os.path.normpath(os.path.join(base, *parts))
+        candidates = [os.path.join(target, "__init__.py")]
+        if parts:
+            candidates.insert(0, target + ".py")
+        return next((c for c in candidates if c in self.module_funcs), None)
+
+    def resolve_call(self, from_file: str, name: str) -> tuple[str, str] | None:
+        """(file, function) a plain-name call `name(...)` written in
+        from_file refers to, or None if it can't be established."""
+        from_file = os.path.abspath(from_file)
+        if name in self.module_funcs.get(from_file, {}):
+            return (from_file, name)
+        imported = self.file_imports.get(from_file, {}).get(name)
+        if imported:
+            module, original, level = imported
+            target = self._module_file(from_file, module, level)
+            if target and original in self.module_funcs.get(target, {}):
+                return (target, original)
+        return None
+
+    def querying_chain(self, key: tuple[str, str] | None) -> list[str] | None:
+        """None if calling this function doesn't (as far as we can tell)
+        run a query; otherwise [name, ...] ending at the function that does
+        it directly -- one element means it queries itself."""
+        if key is None or key not in self._querying:
+            return None
+        chain, seen = [key[1]], {key}
+        while self._querying[key] is not None:
+            key = self._querying[key]
+            if key in seen:
+                break
+            seen.add(key)
+            chain.append(key[1])
+        return chain
 
     def key_is_invalidated(self, shape: str) -> bool:
         if shape == WILDCARD:
