@@ -617,8 +617,22 @@ def _items(an: Analysis, schema: SchemaIndex, contract: dict, file_path: str, pr
                 problem = doctype_problem(self_doctype)
                 if problem:
                     return problem
+                allowed = None
+                sib = container.get("restrict_to_sibling")
+                if sib:                                     # alias: only fields the entry already lists
+                    owner = ctx.nodes[-2] if len(ctx.nodes) >= 2 else ctx.entry.node
+                    _, lst = M._dict_get(owner, sib) if isinstance(owner, ast.Dict) else (None, None)
+                    if lst is None or (isinstance(lst, (ast.List, ast.Tuple)) and not lst.elts):
+                        return _hint(an, f'list the fields in "{sib}" first -- an alias can only rename a field '
+                                         f'that is in that list')
+                    allowed = M._literal_str_list(lst)      # None = built dynamically: can't narrow
+                    if allowed is not None and not [a for a in allowed if a not in existing]:
+                        return _hint(an, f'every field in "{sib}" already has an alias')
                 for it in _field_items(schema, self_doctype, container, existing):
-                    put(it)
+                    if allowed is None or it.label in allowed:
+                        put(it)
+                if allowed is not None and not items:
+                    return _hint(an, f'none of the fields in "{sib}" can take an alias here')
             elif kk == "table_field":
                 problem = doctype_problem(root_doctype)
                 if problem:
@@ -772,8 +786,9 @@ def field_lists(source: str, schema: SchemaIndex, contract: dict | None = None) 
 
     def add(lst, label, doctype):
         if isinstance(lst, ast.List) and doctype and doctype in schema:
-            s, _ = _node_span(lst, lines)
-            out.append({"line": s[0], "character": s[1], "label": label, "doctype": doctype, "count": len(lst.elts)})
+            s, e = _node_span(lst, lines)
+            out.append({"line": s[0], "character": s[1], "end_line": e[0], "end_character": e[1],
+                        "label": label, "doctype": doctype, "count": len(lst.elts)})
 
     for e in M.find_entries(tree):
         d = e.node
@@ -844,6 +859,95 @@ def pick_edit(source: str, line: int, character: int, names: list[str]) -> dict 
     starts = _line_starts(source)
     (sl, sc_), (el, ec) = _to_pos(starts, a), _to_pos(starts, b)
     return {"start": [sl, sc_], "end": [el, ec], "new_text": text}
+
+
+def panel_fields(source: str, line: int, character: int, schema: SchemaIndex,
+                 contract: dict | None = None) -> dict | None:
+    """Everything the side panel shows for the field list the cursor is in: ALL the fields that fit that
+    list (same rules as completion -- date_field only dates, sort_by only sortable, ...), each marked
+    listed / not listed. None when the cursor isn't inside a list of field names.
+
+    The candidate set comes from asking completion about the same list with its elements removed,
+    so the panel can never disagree with what typing would suggest."""
+    contract = contract or C.load_contract()
+    pos = (line, character)
+    inside = [d for d in field_lists(source, schema, contract)
+              if (d["line"], d["character"]) <= pos <= (d["end_line"], d["end_character"])]
+    if not inside:
+        return None
+    hit = max(inside, key=lambda d: (d["line"], d["character"]))     # innermost
+    lst, _, _ = _innermost_list(source, hit["line"], hit["character"])
+    if lst is None:
+        return None
+    from doppio.frappe_lint import fixes as F
+    t = F._Text(source)
+    a, b = t.span(lst)
+    listed = [n for n in (M._const_str(e) for e in lst.elts) if n is not None]
+    emptied = source[:a] + "[]" + source[b:]
+    items = [i for i in complete(emptied, hit["line"], hit["character"] + 1, schema, contract=contract, picker=True)
+             if i.kind != "hint"]
+    items.sort(key=lambda i: i.sort)
+    known = {i.label for i in items}
+    out = [{"name": n, "detail": f"not a field that fits here ({hit['doctype']})", "doc": "", "listed": True,
+            "unknown": True} for n in dict.fromkeys(listed) if n not in known]
+    seen = set(listed)
+    out += [{"name": i.label, "detail": i.detail, "doc": i.documentation or "", "listed": i.label in seen,
+             "unknown": False} for i in items]
+    return {"label": hit["label"], "doctype": hit["doctype"], "line": hit["line"], "character": hit["character"],
+            "fields": out}
+
+
+def toggle_edit(source: str, line: int, character: int, add: list[str], remove: list[str]) -> dict | None:
+    """The ONE edit that adds `add` to and removes `remove` from the field list whose `[` is at
+    (line, character). Only the changed middle of the list is replaced, so the cursor, folding and
+    undo stay sane; the list keeps the way it was written (one per line, trailing comma, comments).
+    None when there is nothing to do or the list can't be found."""
+    from doppio.frappe_lint import fixes as F
+    lst, _, _ = _innermost_list(source, line, character)
+    if lst is None:
+        return None
+    a0 = F._Text(source).span(lst)[0]
+    src = source
+    for name in dict.fromkeys(remove):
+        while True:                                      # one element at a time: edits never overlap
+            lst, _, _ = _innermost_list(src, line, character)
+            if lst is None:
+                return None
+            elt = next((e for e in lst.elts if M._const_str(e) == name), None)
+            if elt is None:
+                break
+            t = F._Text(src)
+            for x, y, txt in F.delete_elt(t, elt):
+                src = src[:x] + txt + src[y:]
+    lst, _, _ = _innermost_list(src, line, character)
+    if lst is None:
+        return None
+    have = {M._const_str(e) for e in lst.elts}
+    new = [n for n in dict.fromkeys(add) if n not in have]
+    if new:
+        t = F._Text(src)
+        for x, y, txt in F.append_items(t, lst, [f'"{n}"' for n in new]):
+            src = src[:x] + txt + src[y:]
+    lst, _, _ = _innermost_list(src, line, character)
+    t = F._Text(src)
+    x, y = t.span(lst)
+    if not lst.elts and not src[x + 1:y - 1].strip():    # emptied: `[\n    ]` -> `[]`
+        src = src[:x] + "[]" + src[y:]
+        y = x + 2
+    new_list = src[a0:y]
+    old_list = source[a0:F._Text(source).span(_innermost_list(source, line, character)[0])[1]]
+    if new_list == old_list:
+        return None
+    k = 0                                                # replace only the part that changed
+    while k < min(len(new_list), len(old_list)) and new_list[k] == old_list[k]:
+        k += 1
+    m = 0
+    while m < min(len(new_list), len(old_list)) - k and new_list[-1 - m] == old_list[-1 - m]:
+        m += 1
+    starts = _line_starts(source)
+    s_pos = _to_pos(starts, a0 + k)
+    e_pos = _to_pos(starts, a0 + len(old_list) - m)
+    return {"start": list(s_pos), "end": list(e_pos), "new_text": new_list[k:len(new_list) - m]}
 
 
 def _child_doctypes(entry_dict, consts, source, lines, starts) -> list[str]:

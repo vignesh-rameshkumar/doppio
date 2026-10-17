@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{csp}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style nonce="{{nonce}}">
+  /* Compact on purpose: two points below the editor's UI font, tight rows, no wasted margins. */
+  :root { --fs: calc(var(--vscode-font-size, 13px) - 2px); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--vscode-font-family, sans-serif);
+    font-size: var(--fs);
+    line-height: 1.25;
+    color: var(--vscode-foreground);
+    background: transparent;
+    overflow-x: hidden;
+  }
+  #head { padding: 4px 8px 3px; position: sticky; top: 0; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); z-index: 1; }
+  #title { display: flex; gap: 6px; align-items: baseline; white-space: nowrap; overflow: hidden; }
+  #title b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  #title span { color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; }
+  #count { margin-left: auto; color: var(--vscode-descriptionForeground); flex: none; }
+  #filter {
+    width: 100%; margin-top: 3px; padding: 1px 5px; height: 20px;
+    font: inherit; color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; outline: none;
+  }
+  #filter:focus { border-color: var(--vscode-focusBorder); }
+  #filter::placeholder { color: var(--vscode-input-placeholderForeground); }
+  #note { padding: 2px 8px; color: var(--vscode-editorWarning-foreground, #cca700); }
+  #msg { padding: 8px; color: var(--vscode-descriptionForeground); }
+  #list { padding: 0 0 6px; }
+  label.row {
+    display: flex; align-items: center; gap: 5px; height: 19px; padding: 0 8px; cursor: pointer;
+    white-space: nowrap; overflow: hidden;
+  }
+  label.row:hover { background: var(--vscode-list-hoverBackground); }
+  label.row input { margin: 0; width: 12px; height: 12px; flex: none; accent-color: var(--vscode-checkbox-background, var(--vscode-focusBorder)); }
+  label.row input:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+  .n { overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 62%; }
+  .d { color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; font-size: calc(var(--fs) - 1px); }
+  label.row.on .n { font-weight: 600; }
+  label.row.bad .n { color: var(--vscode-editorWarning-foreground, #cca700); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div id="head" class="hidden">
+    <div id="title"><b id="what"></b><span id="of"></span><span id="count"></span></div>
+    <input id="filter" type="text" placeholder="Filter fields…" spellcheck="false" autocomplete="off">
+  </div>
+  <div id="note" class="hidden"></div>
+  <div id="msg">Put the cursor inside a list of field names in a GET/POST config (for example the <code>"fields"</code> list). Every field you can use there shows up here.</div>
+  <div id="list"></div>
+<script nonce="{{nonce}}">
+  const vscode = acquireVsCodeApi();
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+
+  function render() {
+    const has = !!(state && state.fields);
+    $("head").classList.toggle("hidden", !has);
+    $("list").textContent = "";
+    if (!has) {
+      $("msg").classList.remove("hidden");
+      $("msg").textContent = (state && state.message) || "Put the cursor inside a list of field names in a GET/POST config (for example the \"fields\" list). Every field you can use there shows up here.";
+      $("note").classList.add("hidden");
+      return;
+    }
+    $("msg").classList.add("hidden");
+    const on = state.fields.filter((f) => f.listed).length;
+    $("what").textContent = state.label;
+    $("of").textContent = state.doctype;
+    $("count").textContent = on + "/" + state.fields.length;
+    const bad = state.fields.some((f) => f.unknown);
+    $("note").classList.toggle("hidden", !bad);
+    $("note").textContent = "⚠ marked names are in the list but don't fit it — untick to remove.";
+    const q = $("filter").value.trim().toLowerCase();
+    const frag = document.createDocumentFragment();
+    for (const f of state.fields) {
+      if (q && !f.name.toLowerCase().includes(q) && !(f.detail || "").toLowerCase().includes(q)) continue;
+      const row = document.createElement("label");
+      row.className = "row" + (f.listed ? " on" : "") + (f.unknown ? " bad" : "");
+      row.title = f.name + (f.doc ? " (" + f.doc + ")" : "") + " — " + f.detail;
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = !!f.listed;
+      cb.addEventListener("change", () => {
+        f.listed = cb.checked;                       // optimistic; the next state message is the truth
+        row.classList.toggle("on", cb.checked);
+        vscode.postMessage({ type: "toggle", name: f.name, listed: cb.checked });
+        const n = state.fields.filter((x) => x.listed).length;
+        $("count").textContent = n + "/" + state.fields.length;
+      });
+      const n = document.createElement("span"); n.className = "n"; n.textContent = (f.unknown ? "⚠ " : "") + f.name;
+      const d = document.createElement("span"); d.className = "d"; d.textContent = f.detail || "";
+      row.append(cb, n, d);
+      frag.appendChild(row);
+    }
+    $("list").appendChild(frag);
+  }
+
+  $("filter").addEventListener("input", render);
+  window.addEventListener("message", (e) => {
+    if (e.data && e.data.type === "state") { state = e.data.state; render(); }
+  });
+  vscode.postMessage({ type: "ready" });
+</script>
+</body>
+</html>

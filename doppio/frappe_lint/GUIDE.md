@@ -89,9 +89,10 @@ missing `roles`, a `link_field` that isn't in `fields`, a Table field in `fields
 keywords (a warning that names the Engine replacement). "Missing key" findings wait until you save, so
 they don't nag while you are mid-sentence. Design notes: README, "Config authoring".
 
-Above every list of field names there is a **`Pick fields… · <DocType>`** code lens: it opens a tick-box
-list of the fields not yet in that list (main, related-parent and child-table lists alike) and adds the
-ones you tick in one go. If suggestions ever don't appear, run **`frappe-lint: Why no suggestions here?`**
+The **Fields panel** (right-hand side bar) lists every field that fits the list your
+cursor is in -- tick to add, untick to remove -- and the **`Pick fields… · <DocType>`** code lens above each
+list opens it on that list (main, related-parent and child-table lists alike). Inside `alias` only the fields
+you already put in `fields` are suggested. If suggestions ever don't appear, run **`frappe-lint: Why no suggestions here?`**
 from the command palette; it says why for that exact spot.
 
 **Quick fixes.** Click the lightbulb (or Ctrl+.) on a finding for a one-click fix when the right answer is

@@ -2,10 +2,10 @@
   "name": "frappe-lint",
   "displayName": "frappe-lint",
   "publisher": "doppio",
-  "description": "Live diagnostics, quick fixes and API Engine config authoring (completion, field picker, scaffold) from frappe-lint for Frappe apps.",
-  "version": "0.3.1",
+  "description": "Live diagnostics, quick fixes and API Engine config authoring (completion, field side panel, scaffold) from frappe-lint for Frappe apps.",
+  "version": "0.5.0",
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.142.0"
   },
   "categories": [
     "Linters"
@@ -33,7 +33,11 @@
     "commands": [
       {
         "command": "frappeLint.pickFields",
-        "title": "frappe-lint: Pick fields for the list at the cursor"
+        "title": "frappe-lint: Show the fields panel for the list at the cursor"
+      },
+      {
+        "command": "frappeLint.quickPickFields",
+        "title": "frappe-lint: Quick-add fields to the list at the cursor (pop-up)"
       },
       {
         "command": "frappeLint.explainHere",
@@ -43,7 +47,26 @@
         "command": "frappeLint.scaffoldConfig",
         "title": "frappe-lint: New API config from DocType\u2026"
       }
-    ]
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "frappeLint",
+          "title": "frappe-lint",
+          "icon": "media/frappe-lint.svg"
+        }
+      ]
+    },
+    "views": {
+      "frappeLint": [
+        {
+          "id": "frappeLint.fields",
+          "name": "Fields",
+          "type": "webview",
+          "icon": "media/frappe-lint.svg"
+        }
+      ]
+    }
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

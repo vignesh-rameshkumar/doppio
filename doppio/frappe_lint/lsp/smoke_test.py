@@ -240,6 +240,33 @@ def main() -> int:
             else:
                 failures.append(f"picker edit: no edit returned ({edit})")
 
+            # side panel: the same list, asked by cursor position, then ticked / unticked
+            panel = run_cmd("frappe-lint.fieldPanel", a[0], a[1], a[2] + 3).get("result") or {}
+            rows = {f["name"]: f for f in panel.get("fields", [])}
+            if (panel.get("label") == "fields" and panel.get("doctype") == "Efforts Log"
+                    and rows.get("name", {}).get("listed") is True and rows.get("employee_name", {}).get("listed") is False
+                    and "logs" not in rows and (panel["line"], panel["character"]) == (a[1], a[2])):
+                print(f"[ok] side panel: {len(rows)} fields of Efforts Log, 'name' ticked, the rest not (found from a cursor inside the list)")
+            else:
+                failures.append(f"side panel: got {panel.get('label')}/{panel.get('doctype')} {sorted(rows)[:6]}")
+            tog = run_cmd("frappe-lint.fieldToggle", a[0], panel["line"], panel["character"],
+                          ["date", "employee_name"], ["name"]).get("result") if panel else None
+            if tog:
+                line_text = lens_src.split("\n")[tog["start"][0]]
+                applied = line_text[:tog["start"][1]] + tog["new_text"] + line_text[tog["end"][1]:]
+                if '"fields": ["date", "employee_name"]' in applied:
+                    print("[ok] side panel toggle: tick 2 + untick 1 -> one small edit with the right list")
+                else:
+                    failures.append(f"side panel toggle produced {applied!r}")
+            else:
+                failures.append(f"side panel toggle: no edit returned ({tog})")
+            outside = run_cmd("frappe-lint.fieldPanel", a[0], 0, 0).get("result")
+            plain = run_cmd("frappe-lint.fieldPanel", uri, 0, 0).get("result")
+            if outside is None and plain is None:
+                print("[ok] side panel: nothing outside a field list, nothing in a non-config file")
+            else:
+                failures.append(f"side panel outside a list: {outside} / {plain}")
+
         why = run_cmd("frappe-lint.explain", lens_uri, 0, lens_src.index('"name"') + 2).get("result") or []
         why_not = run_cmd("frappe-lint.explain", uri, 0, 0).get("result") or []
         if any("suggestion(s) available" in w for w in why) and any("no GET_CONFIGS" in w for w in why_not):

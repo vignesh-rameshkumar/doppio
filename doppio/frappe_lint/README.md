@@ -219,14 +219,30 @@ contain `GET_CONFIGS` / `POST_CONFIGS`.
 
 ### Field picker, hints and "why no suggestions?"
 
-- **Multi-select field picker.** A code lens `Pick fields… · <DocType>` sits above every list of field
-  names in a config (`fields`, `search_fields`, `sort_by`, `filters.optional` / `mandatory`, each
-  related-parent's `fields`, each child table's `fields`; the title names the doctype that list draws
-  from). It opens a QuickPick with tick boxes listing only the fields **not yet in the list**; Enter
-  appends every ticked field as one edit that matches how the list is written (single line,
-  one-per-line, trailing comma or not). Also in the palette: `frappe-lint: Pick fields for the list at
-  the cursor`. The server does the work (`textDocument/codeLens`, commands `frappe-lint.fieldCandidates` /
-  `frappe-lint.fieldEdit`); `extension.js` is only the QuickPick and the `WorkspaceEdit`.
+- **Fields side panel.** The right-hand **Fields** panel is compact (11px
+  text, 19px rows, a filter box): a tick box per field showing **every field that fits the list under your
+  cursor** (`fields`, `search_fields`, `sort_by`, `filters.optional` / `mandatory`, each related-parent's
+  `fields`, each child table's `fields`; the header names the list and its doctype, with a ticked/total
+  count; `sort_by` only offers sortable fields, `search_fields` only text fields, as typing would). Fields
+  already in the list are ticked. **Tick a field to add it, untick to remove it** -- each click is one small
+  edit that keeps the list the way it was written (single line / one-per-line, trailing comma, comments),
+  so Undo works. The panel follows the cursor and keeps the last list when you click elsewhere. A name in
+  the list that doesn't fit it shows with a ⚠ so you can untick it. The code lens
+  `Pick fields… · <DocType>` above every list (and `frappe-lint: Show the fields panel for the list at the
+  cursor`) opens the panel on that list. A pop-up version for quick adds remains in the palette
+  (`frappe-lint: Quick-add fields to the list at the cursor`).
+  **Where it lives.** In the right-hand (secondary) side bar, next to your code, so it doesn't compete with
+  Explorer: the extension contributes its container with `contributes.viewsContainers.secondarySidebar`
+  (needs VS Code 1.142+, the version this was checked against; older builds don't know the key, so the
+  manifest's `engines` refuses them rather than silently showing nothing). The lens, the palette command
+  or *View: Toggle Secondary Side Bar* (Ctrl+Alt+B) opens it. It can be dragged anywhere else and VS Code
+  remembers. The panel is a webview (`media/panel.html`) rather than a native tree because a tree's font
+  and row height can't be set by an extension. The server does the work (`frappe-lint.fieldPanel` /
+  `fieldToggle`); `extension.js` is the webview host and the `WorkspaceEdit`.
+- **`alias` suggests only listed fields.** Inside `"alias": {"…"}` (the entry's own and each related
+  parent's) the key list is limited to the fields already in that entry's `fields` -- the engine rejects
+  an alias for a field that isn't listed -- minus the ones that already have an alias. With no `fields`
+  yet it says "list the fields first". Driven by `restrict_to_sibling` in the contract.
 - **A spot completion can't help says why** (a non-inserting `⚠` item): no `"doctype"` typed yet, the
   doctype isn't a known DocType (with a did-you-mean), or every field is already listed. Silence used to
   look identical to "broken".

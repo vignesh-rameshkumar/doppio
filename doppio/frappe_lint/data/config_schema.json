@@ -104,7 +104,8 @@
         "doc": "GET_API.md#15-response-format"
       },
       "alias": {
-        "type": "map", "key_kind": "field", "scope": "self", "value": {"type": "str"}, "applies": ["get"],
+        "type": "map", "key_kind": "field", "scope": "self", "restrict_to_sibling": "fields",
+        "value": {"type": "str"}, "applies": ["get"],
         "description": "{real_field: alias}. Aliases rename response keys and are accepted in filters / ?fields=.",
         "doc": "GET_API.md#112-aliases"
       },
@@ -140,7 +141,8 @@
                 "description": "Always-applied conditions on the related doctype."}
             }, "description": "Related-parent filters (static only)."},
             "limit": {"type": "int", "min": 1, "description": "Maximum related rows per parent record."},
-            "alias": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "str"},
+            "alias": {"type": "map", "key_kind": "field", "scope": "self", "restrict_to_sibling": "fields",
+              "value": {"type": "str"},
               "description": "{related_field: alias} for the related records."},
             "computed": {"type": "map", "key_kind": "any", "value": {"type": "any"},
               "description": "Computed fields evaluated per related record; they receive the request args."},

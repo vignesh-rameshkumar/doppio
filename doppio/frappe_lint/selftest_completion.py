@@ -10,6 +10,7 @@ Run via `bench lint-selftest`, or: python3 -m doppio.frappe_lint.selftest_comple
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 
@@ -43,7 +44,7 @@ def apply_item(src: str, item) -> str:
     return src[:a] + text + src[b:]
 
 
-def run(schema: SchemaIndex) -> list[str]:
+def run(schema: SchemaIndex, apps_root: str = "") -> list[str]:
     fails: list[str] = []
 
     def labels(text, path="/x/apps/core/core/config/t.py"):
@@ -180,8 +181,28 @@ def run(schema: SchemaIndex) -> list[str]:
     check("related: its keys (no top-level-only keys)",
           rp % '"doctype": "AGK_Employee", <|>', must=["link_field", "rel_field", "result_key", "alias", "computed"],
           must_not=["roles", "doctype"])
-    check("related: alias keys complete from the related doctype's fields",
-          rp % '"doctype": "AGK_Employee", "alias": {"<|>": "x"}', must=["full_name"])
+    check("related: alias keys are limited to the related entry's own fields list",
+          rp % '"doctype": "AGK_Employee", "fields": ["name", "full_name"], "alias": {"<|>": "x"}',
+          must=["name", "full_name"], must_not=["employee_name", "department"])
+    check("related: alias keys offer nothing but a hint while that entry's fields list is empty",
+          rp % '"doctype": "AGK_Employee", "fields": [], "alias": {"<|>": "x"}', must_not=["full_name"])
+    check("related: alias list is read even when `fields` comes after the alias",
+          rp % '"doctype": "AGK_Employee", "alias": {"<|>": "x"}, "fields": ["full_name"]', must=["full_name"],
+          must_not=["name"])
+
+    # ---- root alias: only the fields already in `fields`
+    al = 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", %s}}'
+    check("alias: keys are only the fields listed in this entry's `fields`",
+          al % '"fields": ["name", "date"], "alias": {"<|>": "x"}', must=["name", "date"],
+          must_not=["employee_id"])
+    check("alias: a field that already has an alias is not offered again",
+          al % '"fields": ["name", "date"], "alias": {"name": "id", "<|>": "x"}', must=["date"], must_not=["name"])
+    check("alias: no `fields` yet -> no field names, just a hint",
+          al % '"alias": {"<|>": "x"}', must_not=["name", "date", "employee_id"])
+    check("alias: `fields` defined after the alias still counts",
+          al % '"alias": {"<|>": "x"}, "fields": ["date"]', must=["date"], must_not=["name"])
+    check("alias: `fields` built dynamically (not a literal list) -> can't narrow, offer the doctype's fields",
+          al % '"fields": FIELDS, "alias": {"<|>": "x"}', must=["employee_id", "date"])
 
     # ---- child tables (POST)
     ct = 'POST_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["date"], "child_tables": {%s}}}'
@@ -276,6 +297,94 @@ def run(schema: SchemaIndex) -> list[str]:
     if "ticket_id" in cand or "start_dt" not in cand:
         fails.append(f"picker candidates (child table): got {cand[:8]}")
 
+    # ---- the side panel: every field that fits the list, ticked when listed; toggling = one small edit
+    import ast as _ast
+    from doppio.frappe_lint.completion import panel_fields, toggle_edit
+
+    def panel(text):
+        src, l, c = _split(text)
+        return src, panel_fields(src, l, c, schema)
+
+    base_p = 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": [%s]}}'
+    src, pn = panel(base_p % '"name", "date"<|>')
+    names_ = {f["name"]: f for f in (pn or {}).get("fields", [])}
+    if not pn or pn["label"] != "fields" or pn["doctype"] != "Efforts Log":
+        fails.append(f"panel: wrong list/doctype: {pn and (pn['label'], pn['doctype'])}")
+    elif not (names_.get("name", {}).get("listed") and names_.get("date", {}).get("listed")
+              and names_.get("employee_name") and not names_["employee_name"]["listed"] and "logs" not in names_):
+        fails.append(f"panel: must show ALL fields of the doctype, ticked only when listed (no Table fields): {sorted(names_)[:10]}")
+    # cursor anywhere in the list, including between the elements, finds it
+    src2, pn2 = panel(base_p % '"name", <|>"date"')
+    if not pn2 or pn2["label"] != "fields":
+        fails.append("panel: cursor between elements must still find the list")
+    # outside any field list -> nothing
+    if panel('GET_CONFIGS = {"x": {"roles": ["A<|>"], "doctype": "Efforts Log", "fields": ["name"]}}')[1] is not None:
+        fails.append("panel: a roles list is not a field list")
+    if panel('x = 1<|>\nGET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["name"]}}')[1] is not None:
+        fails.append("panel: cursor outside every list must give nothing")
+    # a listed name that doesn't exist is shown (so it can be unticked), flagged
+    src3, pn3 = panel(base_p % '"name", "nope"<|>')
+    bad = [f for f in (pn3 or {}).get("fields", []) if f.get("unknown")]
+    if [f["name"] for f in bad] != ["nope"] or not bad[0]["listed"]:
+        fails.append(f"panel: an unknown listed name must appear ticked + flagged, got {bad}")
+    # per-list filters apply: date_field only offers dates, sort_by only sortable
+    _, pd = panel('GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["name"], "date_field": "date", "search_fields": [<|>]}}')
+    sf = {f["name"] for f in (pd or {}).get("fields", [])}
+    if not pd or pd["label"] != "search_fields" or "employee_name" not in sf or "date" in sf:
+        fails.append(f"panel: search_fields must offer searchable (text) fields only: {sorted(sf)[:8]}")
+    # related + child lists use THEIR doctype
+    _, pr = panel('GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["name"], "related_parents": '
+                  '[{"doctype": "AGK_Employee", "link_field": "employee_id", "rel_field": "name", "fields": ["full_name"<|>]}]}}')
+    rf = {f["name"]: f["listed"] for f in (pr or {}).get("fields", [])}
+    if not pr or pr["doctype"] != "AGK_Employee" or rf.get("full_name") is not True or "employee_name" in rf:
+        fails.append(f"panel (related): {pr and pr['doctype']} {sorted(rf)[:6]}")
+
+    def toggled(text, add=(), remove=()):
+        src, l, c = _split(text)
+        pn_ = panel_fields(src, l, c, schema)
+        if pn_ is None:
+            return None
+        edit = toggle_edit(src, pn_["line"], pn_["character"], list(add), list(remove))
+        if edit is None:
+            return src
+        a, b = _offset(src, *edit["start"]), _offset(src, *edit["end"])
+        out = src[:a] + edit["new_text"] + src[b:]
+        _ast.parse(out)
+        return out
+
+    multi = 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": [\n    "name",  # the id\n    "date",\n    "crew",\n<|>]}}'
+    tcases = (
+        ("add to a one-line list", base_p % '"name"<|>', ["date", "crew"], [], base_p % '"name", "date", "crew"'),
+        ("remove from a one-line list", base_p % '"name", "date", "crew"<|>', [], ["date"], base_p % '"name", "crew"'),
+        ("remove the first", base_p % '"name", "date"<|>', [], ["name"], base_p % '"date"'),
+        ("remove the last", base_p % '"name", "date"<|>', [], ["date"], base_p % '"name"'),
+        ("add and remove in one go", base_p % '"name", "date"<|>', ["crew"], ["name"], base_p % '"date", "crew"'),
+        ("remove everything -> []", base_p % '"name", "date"<|>', [], ["name", "date"], base_p % ''),
+        ("adding what is already there is a no-op", base_p % '"name"<|>', ["name"], [], base_p % '"name"'),
+        ("removing what is not there is a no-op", base_p % '"name"<|>', [], ["date"], base_p % '"name"'),
+        ("remove a duplicate entry (all copies)", base_p % '"name", "date", "name"<|>', [], ["name"], base_p % '"date"'),
+        ("multi-line: remove one keeps comments + layout", multi, [], ["date"],
+         'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": [\n    "name",  # the id\n    "crew",\n]}}'),
+        ("multi-line: add keeps the trailing comma style", multi, ["employee_name"], [],
+         'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": [\n    "name",  # the id\n    "date",\n    "crew",\n    "employee_name",\n]}}'),
+        ("multi-line: remove everything", 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": [\n    "name",\n    "date",\n<|>]}}',
+         [], ["name", "date"], 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": []}}'),
+    )
+    for name, text, add, rem, expect in tcases:
+        try:
+            got = toggled(text, add, rem)
+        except Exception as exc:
+            fails.append(f"panel toggle ({name}): crashed {exc!r}")
+            continue
+        if got != expect:
+            fails.append(f"panel toggle ({name}):\n      got      {got!r}\n      expected {expect!r}")
+    # the edit is MINIMAL: a one-field toggle in a long list touches only that field's text
+    src, l, c = _split(base_p % '"name", "date", "crew", "employee_name"<|>')
+    pn_ = panel_fields(src, l, c, schema)
+    e = toggle_edit(src, pn_["line"], pn_["character"], [], ["date"])
+    if not e or (e["end"][1] - e["start"][1]) > len('"date", ') + 1:
+        fails.append(f"panel toggle: edit should be minimal, got {e}")
+
     lens_src = ('GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["name"], "search_fields": ["employee_name"],\n'
                 '  "filters": {"optional": ["date"]},\n'
                 '  "related_parents": [{"doctype": "AGK_Employee", "link_field": "employee_id", "rel_field": "name", "fields": ["full_name"]}]},\n'
@@ -309,6 +418,54 @@ def run(schema: SchemaIndex) -> list[str]:
     if avg_ms > 60:
         fails.append(f"speed: a completion took {avg_ms:.0f}ms on average (budget 60ms)")
     print(f"      completion latency: {avg_ms:.1f}ms average over 30 field completions")
+    fails += _panel_property_test(schema, apps_root)
+    return fails
+
+
+def _panel_property_test(schema: SchemaIndex, apps_root: str) -> list[str]:
+    """Side panel on every field list of every real config in the bench: the panel exists, and ticking
+    some fields / unticking all / both leaves valid Python with exactly the intended set listed."""
+    import ast as _ast
+    import glob
+    from doppio.frappe_lint.completion import _line_starts, _to_offset, field_lists, panel_fields, toggle_edit
+    fails, lists, toggles = [], 0, 0
+    for path in sorted(glob.glob(os.path.join(apps_root, "*", "*", "config", "*.py"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                src = fh.read()
+            _ast.parse(src)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        if "_CONFIGS" not in src:
+            continue
+        rel = os.path.relpath(path, apps_root)
+        for d in field_lists(src, schema):
+            lists += 1
+            at = (d["line"], d["character"])
+            pn = panel_fields(src, *at, schema)
+            if pn is None:
+                fails.append(f"panel property: {rel}:{at[0] + 1} {d['label']}: no panel for a known field list")
+                continue
+            listed = [f["name"] for f in pn["fields"] if f["listed"]]
+            free = [f["name"] for f in pn["fields"] if not f["listed"]][:3]
+            for add, rem in ((free, []), ([], listed), (free, listed[:1])):
+                toggles += 1
+                edit = toggle_edit(src, *at, add, rem)
+                out = src
+                if edit:
+                    st = _line_starts(src)
+                    out = src[:_to_offset(st, src, *edit["start"])] + edit["new_text"] + src[_to_offset(st, src, *edit["end"]):]
+                try:
+                    _ast.parse(out)
+                except SyntaxError as exc:
+                    fails.append(f"panel property: {rel}:{at[0] + 1} {d['label']} add={add} remove={rem}: broke the file ({exc})")
+                    continue
+                after = panel_fields(out, *at, schema)
+                got = {f["name"] for f in (after or {}).get("fields", []) if f["listed"]}
+                want = (set(listed) - set(rem)) | set(add)
+                if got != want:
+                    fails.append(f"panel property: {rel}:{at[0] + 1} {d['label']} add={add} remove={rem}: listed {sorted(got ^ want)} wrong")
+    print(f"      side panel: {toggles} toggles over {lists} real field lists, all valid")
     return fails
 
 
@@ -318,7 +475,7 @@ def main(apps_root: str | None = None) -> int:
     if not apps_root:
         print("[skip] completion: needs a real bench for the DocType schema")
         return 0
-    fails = run(SchemaIndex.build(apps_root))
+    fails = run(SchemaIndex.build(apps_root), apps_root)
     if fails:
         print(f"[FAIL] completion: {len(fails)} failure(s)")
         for f in fails:

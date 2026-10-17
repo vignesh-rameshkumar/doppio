@@ -95,10 +95,10 @@ function startClient(resolved) {
 // ---- config authoring: multi-select field picker, "why no suggestions?", typing trigger ----
 //
 // The heavy lifting (which fields, what edit) lives in the language server and is tested over the
-// real protocol (lsp/smoke_test.py); this is only the UI: a QuickPick with tick boxes, an output
-// channel, and one document listener.
+// real protocol (lsp/smoke_test.py); this is only the UI: the "Fields" side panel (a compact webview with tick
+// boxes), a QuickPick for quick adds, an output channel, and a few listeners.
 
-async function pickFields(uri, line, character, label) {
+async function quickPickFields(uri, line, character, label) {
   if (!client) return;
   const editor = vscode.window.activeTextEditor;
   if (uri === undefined) {                       // run from the command palette: use the cursor
@@ -140,6 +140,159 @@ async function pickFields(uri, line, character, label) {
     new vscode.Position(edit.start[0], edit.start[1]), new vscode.Position(edit.end[0], edit.end[1])), edit.new_text);
   await vscode.workspace.applyEdit(we);
   vscode.window.setStatusBarMessage("frappe-lint: added " + picks.length + " field(s)", 3000);
+}
+
+// ---- the "Fields" side panel ------------------------------------------------------------------
+//
+// A compact webview (media/panel.html) in its own right-hand (secondary side bar) container listing EVERY field that fits
+// the field list under the cursor (fields / search_fields / sort_by / filters / related / child tables),
+// ticked when the list already has it. Ticking adds, unticking removes -- each click is one small edit
+// computed by the server (frappe-lint.fieldToggle), so undo works and the list keeps the way it was
+// written. It follows the cursor; when the cursor is outside any field list it keeps the last one.
+//
+// A webview rather than a native tree because a tree's font and row height can't be changed by an extension,
+// and this panel is meant to be small. The container is contributed to the SECONDARY side bar (right-hand,
+// next to the code) via contributes.viewsContainers.secondarySidebar; the user can drag it elsewhere and
+// VS Code remembers.
+
+const VIEW_ID = "frappeLint.fields";
+
+class FieldPanel {
+  constructor(context) {
+    this.context = context;
+    this.current = null;      // {uri, line, character}: the `[` of the list on show
+    this.state = null;        // server answer for it
+    this.view = null;         // the WebviewView, once VS Code has resolved it
+    this.ready = false;       // the page has loaded and can take messages
+    this._seq = 0;
+    this._timer = null;
+    this._queue = Promise.resolve();
+    this._resolved = new Promise((r) => { this._resolve = r; });
+  }
+
+  resolveWebviewView(view) {
+    this.view = view;
+    this.ready = false;
+    view.webview.options = { enableScripts: true, localResourceRoots: [] };
+    view.webview.html = this._html(view.webview);
+    this.context.subscriptions.push(
+      view.webview.onDidReceiveMessage((m) => this._onMessage(m)),
+      view.onDidChangeVisibility(() => { if (view.visible) this.refresh(); }),
+      view.onDidDispose(() => { if (this.view === view) { this.view = null; this.ready = false; } }));
+    this._resolve();
+    this._render();
+  }
+
+  _html(webview) {
+    const nonce = require("crypto").randomBytes(16).toString("hex");
+    const csp = ["default-src 'none'", "style-src 'nonce-" + nonce + "'", "script-src 'nonce-" + nonce + "'"].join("; ");
+    const file = path.join(this.context.extensionPath, "media", "panel.html");
+    return fs.readFileSync(file, "utf8").replace(/{{nonce}}/g, nonce).replace(/{{csp}}/g, csp);
+  }
+
+  _onMessage(m) {
+    if (!m) return;
+    if (m.type === "ready") { this.ready = true; this._render(); }
+    else if (m.type === "toggle") this.toggle(m.name, m.listed);
+  }
+
+  _post(state) {
+    if (!this.view || !this.ready) return;
+    this.view.webview.postMessage({ type: "state", state });
+  }
+
+  _render() {
+    const st = this.state;
+    if (this.view) {
+      this.view.title = "Fields";
+      this.view.description = st ? st.label + " · " + st.doctype : undefined;
+      const n = st ? st.fields.filter((f) => f.listed).length : 0;
+      this.view.badge = st ? { value: n, tooltip: n + " field(s) in " + st.label } : undefined;
+    }
+    this._post(st ? { label: st.label, doctype: st.doctype, fields: st.fields }
+                  : { message: client ? undefined
+                        : "The frappe-lint language server isn't running (no bench found above this workspace/file)." });
+  }
+
+  // Ask the server about the list under the cursor (or, outside any list, the one already on show).
+  async refresh({ useCursor = true } = {}) {
+    if (!client || !this.view || !this.view.visible) return;
+    const seq = ++this._seq;
+    const ask = (uri, line, ch) => vscode.commands.executeCommand("frappe-lint.fieldPanel", uri, line, ch);
+    let res = null, at = null;
+    try {
+      const ed = vscode.window.activeTextEditor;
+      if (useCursor && ed && ed.document.languageId === "python") {
+        const p = ed.selection.active, uri = ed.document.uri.toString();
+        res = await ask(uri, p.line, p.character);
+        if (res) at = { uri, line: res.line, character: res.character };
+      }
+      if (!res && this.current) {
+        res = await ask(this.current.uri, this.current.line, this.current.character);
+        if (res) at = { uri: this.current.uri, line: res.line, character: res.character };
+      }
+    } catch (e) {
+      return;                                   // server restarting / busy: keep what is shown
+    }
+    if (seq !== this._seq) return;              // a newer refresh superseded this one
+    this.current = at;
+    this.state = res || null;
+    this._render();
+  }
+
+  // Debounced -- cursor moves and typing fire constantly.
+  schedule(ms = 150) {
+    clearTimeout(this._timer);
+    this._timer = setTimeout(() => this.refresh(), ms);
+  }
+
+  // Lens click / palette: show THIS list and bring the panel forward.
+  async reveal(uri, line, character) {
+    if (uri !== undefined) {
+      this.current = { uri, line, character };
+      this.state = null;
+    }
+    await vscode.commands.executeCommand(VIEW_ID + ".focus");
+    await Promise.race([this._resolved, new Promise((r) => setTimeout(r, 3000))]);   // VS Code resolves the view on focus
+    await this.refresh({ useCursor: uri === undefined });
+  }
+
+  // Tick / untick. Serialised so quick successive clicks never race on stale positions.
+  toggle(name, listed) {
+    this._queue = this._queue.then(async () => {
+      const cur = this.current;
+      if (!cur) return;
+      const edit = await vscode.commands.executeCommand(
+        "frappe-lint.fieldToggle", cur.uri, cur.line, cur.character, listed ? [name] : [], listed ? [] : [name]);
+      if (edit) {
+        const we = new vscode.WorkspaceEdit();
+        we.replace(vscode.Uri.parse(cur.uri), new vscode.Range(
+          new vscode.Position(edit.start[0], edit.start[1]), new vscode.Position(edit.end[0], edit.end[1])), edit.new_text);
+        await vscode.workspace.applyEdit(we);
+      }
+      await this.refresh({ useCursor: false });
+    }).catch((e) => vscode.window.showErrorMessage("frappe-lint: couldn't update the list: " + e));
+    return this._queue;
+  }
+}
+
+let panel;
+function registerFieldPanel(context) {
+  panel = new FieldPanel(context);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(VIEW_ID, panel, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.window.onDidChangeTextEditorSelection(() => panel.schedule(150)),
+    vscode.window.onDidChangeActiveTextEditor(() => panel.schedule(50)),
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      const ed = vscode.window.activeTextEditor;
+      if (ed && e.document === ed.document && e.contentChanges.length) panel.schedule(300);
+    }));
+  return panel;
+}
+
+// The lens / palette entry point: open the side panel on that list.
+async function pickFields(uri, line, character) {
+  if (panel) await panel.reveal(uri, line, character);
 }
 
 // ---- "New config from DocType..." ------------------------------------------------------------
@@ -282,7 +435,9 @@ function activate(context) {
     }
     return fn(...args);
   };
+  registerFieldPanel(context);
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.pickFields", needServer(pickFields)));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.quickPickFields", needServer(quickPickFields)));
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.explainHere", needServer(explainHere)));
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.scaffoldConfig", needServer(scaffoldConfig)));
 
@@ -295,6 +450,7 @@ function activate(context) {
     return;
   }
   context.subscriptions.push(startClient(resolved));
+  if (panel) panel._render();                    // swap the "server isn't running" message for the usage hint
   registerTypingTrigger(context);
 }
 
@@ -302,4 +458,4 @@ function deactivate() {
   return client ? client.stop() : undefined;
 }
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, _panel: () => panel };   // _panel: for test_client.js

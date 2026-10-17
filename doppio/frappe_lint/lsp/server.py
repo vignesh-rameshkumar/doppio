@@ -625,6 +625,26 @@ def field_edit(ls: LanguageServer, *args):
     return _completion.pick_edit(ls.workspace.get_text_document(uri).source, line, char, list(names))
 
 
+@server.command("frappe-lint.fieldPanel")
+def field_panel(ls: LanguageServer, *args):
+    """For the side panel: the field list the cursor is in, with ALL fields that fit it, each ticked
+    when already listed -> {label, doctype, line, character, fields:[{name, detail, doc, listed, unknown}]}
+    or null when the cursor isn't in a field list."""
+    uri, line, char = _args(args)[:3]
+    doc = ls.workspace.get_text_document(uri)
+    if "_CONFIGS" not in doc.source:               # called on every cursor move: stay free for ordinary files
+        return None
+    return _completion.panel_fields(doc.source, line, char, _get_schema(ls, to_fs_path(uri) or uri))
+
+
+@server.command("frappe-lint.fieldToggle")
+def field_toggle(ls: LanguageServer, *args):
+    """Tick / untick in the side panel: ONE minimal edit that adds `add` to and removes `remove` from the
+    list whose `[` is at (line, character) -> {start, end, new_text} or null (nothing to change)."""
+    uri, line, char, add, remove = _args(args)[:5]
+    return _completion.toggle_edit(ls.workspace.get_text_document(uri).source, line, char, list(add), list(remove))
+
+
 @server.command("frappe-lint.explain")
 def explain_here(ls: LanguageServer, *args):
     """Plain-language answer to 'why am I not getting suggestions here?' -> [str]."""
