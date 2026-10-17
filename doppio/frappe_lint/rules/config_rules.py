@@ -58,7 +58,7 @@ class ConfigWrongType(_ConfigRule):
 @rule(id="FRP-CFG013", severity="error")
 class ConfigBadValue(_ConfigRule):
     """A value outside what the key allows: `limit` < 1, `sort_order` not ASC/DESC,
-    a custom message over 500 characters."""
+    a custom message over 500 characters, an empty `roles` list (the engine skips the config)."""
 
 
 @rule(id="FRP-CFG014", severity="error")

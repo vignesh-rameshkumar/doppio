@@ -833,37 +833,17 @@ def pick_candidates(source: str, line: int, character: int, schema: SchemaIndex,
 
 def pick_edit(source: str, line: int, character: int, names: list[str]) -> dict | None:
     """The one edit that appends `names` to the list at (line, character), matching how the
-    list is already written (single line vs one-per-line, trailing comma or not)."""
+    list is already written (single line vs one-per-line, trailing comma or not, a trailing
+    `# comment` stays on its own line). Shares its routine with the quick fixes (fixes.py)."""
     lst, lines, _ = _innermost_list(source, line, character)
     if lst is None or not names:
         return None
+    from doppio.frappe_lint import fixes as F
+    t = F._Text(source)
+    a, b, text = F.append_items(t, lst, [f'"{n}"' for n in names])[0]
     starts = _line_starts(source)
-    quoted = [f'"{n}"' for n in names]
-    s, e = _node_span(lst, lines)
-    close_off = _to_offset(starts, source, e[0], e[1]) - 1                   # offset of the `]`
-    if not lst.elts:
-        at = _to_offset(starts, source, s[0], s[1]) + 1                      # right after `[`
-        text = ", ".join(quoted)
-    else:
-        last = lst.elts[-1]
-        _, last_end = _node_span(last, lines)
-        at = _to_offset(starts, source, *last_end)
-        j = at
-        while j < close_off and source[j] in " \t\r\n":
-            j += 1
-        trailing = j < close_off and source[j] == ","
-        if trailing:
-            at = j + 1
-        multiline = lst.elts[-1].lineno != lst.elts[0].lineno or lst.lineno != lst.elts[0].lineno
-        if multiline:
-            first_of_last_line = lines[last.lineno - 1]
-            indent = first_of_last_line[:len(first_of_last_line) - len(first_of_last_line.lstrip())]
-            body = (",\n" + indent).join(quoted)
-            text = ("\n" + indent + body + ",") if trailing else (",\n" + indent + body)
-        else:
-            text = (" " + ", ".join(quoted) + ",") if trailing else (", " + ", ".join(quoted))
-    sl, sc_ = _to_pos(starts, at)
-    return {"start": [sl, sc_], "end": [sl, sc_], "new_text": text}
+    (sl, sc_), (el, ec) = _to_pos(starts, a), _to_pos(starts, b)
+    return {"start": [sl, sc_], "end": [el, ec], "new_text": text}
 
 
 def _child_doctypes(entry_dict, consts, source, lines, starts) -> list[str]:

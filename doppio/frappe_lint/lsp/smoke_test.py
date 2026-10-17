@@ -45,6 +45,7 @@ def main() -> int:
             "processId": os.getpid(),
             "rootUri": None,
             "capabilities": {},
+            "initializationOptions": {"clientVersion": "0.3.1"},   # what the real extension reports
         })
         assert "result" in init, f"initialize failed: {init}"
         client.notify("initialized", {})
@@ -209,10 +210,10 @@ def main() -> int:
             "textDocument": {"uri": lens_uri, "languageId": "python", "version": 1, "text": lens_src}})
         lenses = (client.request("textDocument/codeLens", {"textDocument": {"uri": lens_uri}}, timeout=30.0)
                   .get("result") or [])
-        titles = [l["command"]["title"] for l in lenses]
-        if len(lenses) == 2 and all(l["command"]["command"] == "frappeLint.pickFields" for l in lenses) \
-                and any("Efforts Log" in t for t in titles) and any("AGK_Employee" in t for t in titles):
-            print(f"[ok] code lens: {len(lenses)} 'Pick fields' lenses (main + related), titled with their doctype")
+        pick_lenses = [l for l in lenses if l["command"]["command"] == "frappeLint.pickFields"]
+        titles = [l["command"]["title"] for l in pick_lenses]
+        if len(pick_lenses) == 2 and any("Efforts Log" in t for t in titles) and any("AGK_Employee" in t for t in titles):
+            print(f"[ok] code lens: {len(pick_lenses)} 'Pick fields' lenses (main + related), titled with their doctype")
         else:
             failures.append(f"code lens: expected 2 pickFields lenses (Efforts Log + AGK_Employee), got {titles}")
 
@@ -220,8 +221,8 @@ def main() -> int:
             return client.request("workspace/executeCommand", {"command": command, "arguments": list(arguments)},
                                   timeout=30.0)
 
-        if lenses:
-            a = lenses[0]["command"]["arguments"]           # [uri, line, character, label] of the main `fields` list
+        if pick_lenses:
+            a = pick_lenses[0]["command"]["arguments"]           # [uri, line, character, label] of the main `fields` list
             cands = (run_cmd("frappe-lint.fieldCandidates", a[0], a[1], a[2]).get("result")) or []
             labels = [c["label"] for c in cands]
             if "employee_name" in labels and "name" not in labels and "logs" not in labels:
@@ -262,6 +263,124 @@ def main() -> int:
             print("[ok] no doctype yet -> one visible hint explaining why, not silence")
         else:
             failures.append(f"hint: expected one 'doctype first' hint, got {[i['label'] for i in hint_items][:3]}")
+
+        # --- 9. quick fixes: a typo -> diagnostic -> lightbulb action -> applying it gives valid code ---
+        def apply_workspace_edit(src, edit_uri, workspace_edit):
+            lines_ = src.split("\n")
+            offs = [0]
+            for ln in lines_:
+                offs.append(offs[-1] + len(ln) + 1)
+            edits = sorted(workspace_edit["changes"][edit_uri],
+                           key=lambda e: (e["range"]["start"]["line"], e["range"]["start"]["character"]), reverse=True)
+            out = src
+            for e in edits:
+                a = offs[e["range"]["start"]["line"]] + e["range"]["start"]["character"]
+                b = offs[e["range"]["end"]["line"]] + e["range"]["end"]["character"]
+                out = out[:a] + e["newText"] + out[b:]
+            return out
+
+        fix_path = os.path.join(tmpdir, "_smoke_fix.py")
+        fix_src = ('GET_CONFIGS = {"x": {"doctype": "Efforts Log", "roles": ["R"], "fields": ["name", "employee_nme"],\n'
+                   '                  "serch_fields": ["name"]}}\n')
+        with open(fix_path, "w") as f:
+            f.write(fix_src)
+        fix_uri = _uri(fix_path)
+        before = client.notification_count()
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": fix_uri, "languageId": "python", "version": 1, "text": fix_src}})
+        fix_diags = client.wait_for_diagnostics(fix_uri, after=before, timeout=30.0)
+
+        def actions_at(src, diag):
+            return client.request("textDocument/codeAction", {
+                "textDocument": {"uri": fix_uri}, "range": diag["range"],
+                "context": {"diagnostics": fix_diags, "only": ["quickfix"]}}, timeout=15.0).get("result") or []
+
+        typo = next((d for d in fix_diags if d.get("code") == "FRP-CFG010"), None)
+        acts = actions_at(fix_src, typo) if typo else []
+        act = next((a for a in acts if a["title"] == "Change 'serch_fields' to 'search_fields'"), None)
+        if act and act.get("isPreferred") and act["kind"] == "quickfix":
+            fixed = apply_workspace_edit(fix_src, fix_uri, act["edit"])
+            try:
+                import ast as _ast
+                _ast.parse(fixed)
+                ok_fix = '"search_fields": ["name"]' in fixed and "serch_fields" not in fixed
+            except SyntaxError:
+                ok_fix = False
+            (print("[ok] quick fix: typo'd key -> 'Change ... to ...' (preferred), applying it gives valid code")
+             if ok_fix else failures.append(f"quick fix produced {fixed!r}"))
+        else:
+            failures.append(f"quick fix: expected the did-you-mean action, got {[a['title'] for a in acts]}")
+
+        old_rule = next((d for d in fix_diags if d.get("code") == "FRP-CFG002"), None)
+        acts2 = actions_at(fix_src, old_rule) if old_rule else []
+        if any(a["title"] == "Change 'employee_nme' to 'employee_name'" for a in acts2) and \
+                any(a["title"].startswith("Remove 'employee_nme'") for a in acts2):
+            print("[ok] quick fix: unknown field (older CFG002) -> change to the suggestion, or remove it")
+        else:
+            failures.append(f"quick fix (CFG002): got {[a['title'] for a in acts2]} (diag data: {old_rule and old_rule.get('data')})")
+
+        # --- 10. scaffold: pick a DocType, get an entry, insert it ---
+        scaf_path = os.path.join(tmpdir, "_smoke_scaffold.py")
+        scaf_src = "import frappe\n\nGET_CONFIGS = {}\n"
+        with open(scaf_path, "w") as f:
+            f.write(scaf_src)
+        scaf_uri = _uri(scaf_path)
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": scaf_uri, "languageId": "python", "version": 1, "text": scaf_src}})
+        lenses2 = client.request("textDocument/codeLens", {"textDocument": {"uri": scaf_uri}}, timeout=30.0).get("result") or []
+        add = [l for l in lenses2 if l["command"]["command"] == "frappeLint.scaffoldConfig"]
+        if len(add) == 1 and "New GET config" in add[0]["command"]["title"] and add[0]["command"]["arguments"][1] == "get":
+            print("[ok] code lens on GET_CONFIGS: 'New GET config from DocType...'")
+        else:
+            failures.append(f"scaffold lens: {[l['command']['title'] for l in lenses2]}")
+        dts = run_cmd("frappe-lint.listDoctypes", scaf_uri).get("result") or []
+        info = run_cmd("frappe-lint.scaffoldInfo", scaf_uri, "get", "Efforts Log").get("result") or {}
+        if dts and any(d["name"] == "Efforts Log" for d in dts) and info.get("suggested_key") == "efforts_log_list" \
+                and any(f["picked"] for f in info.get("fields", [])):
+            print(f"[ok] scaffold info: {len(dts)} DocTypes listed; suggested key '{info['suggested_key']}', "
+                  f"{sum(f['picked'] for f in info['fields'])} fields pre-ticked")
+        else:
+            failures.append(f"scaffoldInfo: {info if not dts else {k: info.get(k) for k in ('suggested_key', 'error')}}")
+        picked = [f["name"] for f in info.get("fields", []) if f["picked"]]
+        edit = run_cmd("frappe-lint.scaffoldEdit", scaf_uri, "get", "Efforts Log", info.get("suggested_key", "k"), picked).get("result") or {}
+        if edit.get("new_text"):
+            lines_ = scaf_src.split("\n")
+            offs = [0]
+            for ln in lines_:
+                offs.append(offs[-1] + len(ln) + 1)
+            a = offs[edit["start"][0]] + edit["start"][1]
+            b = offs[edit["end"][0]] + edit["end"][1]
+            result = scaf_src[:a] + edit["new_text"] + scaf_src[b:]
+            try:
+                import ast as _ast
+                _ast.parse(result)
+                good = '"efforts_log_list": {' in result and '"roles": ["System Manager"]' in result
+            except SyntaxError:
+                good = False
+            (print("[ok] scaffold edit: inserts a valid, complete GET config into the empty GET_CONFIGS")
+             if good else failures.append(f"scaffold edit produced {result!r}"))
+        else:
+            failures.append(f"scaffoldEdit: {edit}")
+
+        # --- 11. a STALE extension must not be offered lenses it can't run ---
+        for label, opts in (("no version (0.1.0 extension)", None), ("old version 0.2.0", {"clientVersion": "0.2.0"}),
+                            ("0.3.0, which had the commands but did not report a version", {"clientVersion": "0.3.0"})):
+            stale = LspClient(server_cmd)
+            try:
+                stale.request("initialize", {"processId": os.getpid(), "rootUri": None, "capabilities": {},
+                                             **({"initializationOptions": opts} if opts else {})})
+                stale.notify("initialized", {})
+                stale.notify("textDocument/didOpen", {
+                    "textDocument": {"uri": lens_uri, "languageId": "python", "version": 1, "text": lens_src}})
+                got = stale.request("textDocument/codeLens", {"textDocument": {"uri": lens_uri}}, timeout=30.0).get("result") or []
+                cmds = [l["command"]["command"] for l in got]
+                if cmds == ["workbench.action.reloadWindow"] and "out of date" in got[0]["command"]["title"] \
+                        and "bench lint-vscode-install" in got[0]["command"]["title"]:
+                    print(f"[ok] stale client ({label}): ONE 'extension out of date' lens, no broken pick/scaffold buttons")
+                else:
+                    failures.append(f"stale client ({label}): expected only the update lens, got {cmds}")
+            finally:
+                stale.shutdown()
 
     finally:
         client.shutdown()

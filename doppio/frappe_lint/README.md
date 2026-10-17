@@ -246,6 +246,31 @@ Client changes need the extension reinstalled and the window reloaded: `bench li
 "Developer: Reload Window". The client glue is covered by `node editors/vscode/test_client.js` (against a
 faked `vscode` API); everything server-side by `lsp/smoke_test.py` over real JSON-RPC.
 
+### Quick fixes (`fixes.py`)
+
+`textDocument/codeAction` re-analyses the buffer with the same walker the rules use, takes the findings
+that touch the cursor/selection, and turns each finding's `meta` (`fix_kind` + the AST nodes involved) into
+one text edit. Kinds: `replace_string`, `delete_pair`, `delete_elt`, `literal`, `wrap_list`, `insert_key`,
+`append_list`, `move_key_up`, `factory_message`. The edits are *minimal and style-preserving*: quote style kept,
+a pair deleted together with its comma (and its whole line when alone on it), appends match the literal's own
+layout (one line vs one per line, trailing comma or not, a trailing `# comment` stays on its own line).
+The older `FRP-CFG001`-`003` get their did-you-mean through `Diagnostic.data` (`{"fix": suggestion}`).
+`selftest_fixes` applies **every** fix it can generate, one at a time, to the rule fixtures and all real configs
+in the bench, and requires: still valid Python, the finding is gone, no new finding appears (except "add a
+missing key", which knowingly leaves an empty value). That test is what found two real defects while this was
+built (stray whitespace after one-line deletes; a fuzzy "did you mean" that would have created a duplicate key).
+
+### Scaffold (`scaffold.py`)
+
+"New config from DocType…": the server computes defaults from what the DocType declares (list-view fields,
+title field, its own `search_fields` / `sort_field` / `sort_order`, standard filters, Table fields for POST,
+read-only / hidden fields excluded from POST), renders the entry, and inserts it into an empty container, an
+existing one (blank line between entries) or a new container at the end of the file. `roles` is a narrow
+placeholder with a TODO. `selftest_scaffold` scaffolds **every DocType in the bench, GET and POST** (2,455
+combinations), and requires zero findings from the rules; on a bench with a site it also requires the engine's own
+validator to accept a sample. `SchemaIndex` therefore also keeps `in_list_view`, `in_standard_filter`,
+`read_only`, `hidden` per field and `title_field` / `search_fields` / `sort_*` per DocType (old caches still load).
+
 ### Changing the contract
 1. Edit `core/core/api_engine/config_schema.json` (and the engine code it describes).
 2. `bench lint-contract-sync` copies it into doppio's vendored snapshot. Commit both.

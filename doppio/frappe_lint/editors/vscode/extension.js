@@ -82,8 +82,11 @@ function startClient(resolved) {
     transport: TransportKind.stdio,
     options: { env: { ...process.env, PYTHONPATH: resolved.doppioPath } },
   };
+  // The server only offers lenses whose commands this extension has, judged by this version.
+  const self = vscode.extensions.getExtension("doppio.frappe-lint");
   const clientOptions = {
     documentSelector: [{ scheme: "file", language: "python" }],
+    initializationOptions: { clientVersion: self ? self.packageJSON.version : undefined },
   };
   client = new LanguageClient("frappeLint", "frappe-lint", serverOptions, clientOptions);
   return client.start();
@@ -133,9 +136,94 @@ async function pickFields(uri, line, character, label) {
     return;
   }
   const we = new vscode.WorkspaceEdit();
-  we.insert(vscode.Uri.parse(uri), new vscode.Position(edit.start[0], edit.start[1]), edit.new_text);
+  we.replace(vscode.Uri.parse(uri), new vscode.Range(
+    new vscode.Position(edit.start[0], edit.start[1]), new vscode.Position(edit.end[0], edit.end[1])), edit.new_text);
   await vscode.workspace.applyEdit(we);
   vscode.window.setStatusBarMessage("frappe-lint: added " + picks.length + " field(s)", 3000);
+}
+
+// ---- "New config from DocType..." ------------------------------------------------------------
+//
+// DocType -> tick the fields -> name it -> a working entry is inserted, cursor on the `roles` TODO.
+// Defaults (list-view fields, the DocType's own search fields / sort order, Table fields for POST)
+// and the insertion are computed by the server (scaffold.py) and tested on every DocType in the bench.
+
+async function scaffoldConfig(uri, kind) {
+  if (!client) return;
+  const editor = vscode.window.activeTextEditor;
+  if (uri === undefined) {                       // from the command palette
+    if (!editor || editor.document.languageId !== "python") {
+      vscode.window.showInformationMessage("frappe-lint: open the Python config file (e.g. <app>/config/get.py) first.");
+      return;
+    }
+    uri = editor.document.uri.toString();
+  }
+  if (kind === undefined) {
+    const text = editor ? editor.document.getText() : "";
+    const hasGet = /GET_CONFIGS\s*[:=]/.test(text), hasPost = /POST_CONFIGS\s*[:=]/.test(text);
+    const choice = await vscode.window.showQuickPick(
+      [{ label: "GET config", description: "read / list data", kind: "get", picked: hasGet && !hasPost },
+       { label: "POST config", description: "create / update data", kind: "post", picked: hasPost && !hasGet }],
+      { title: "frappe-lint: new API config -- which kind?" });
+    if (!choice) return;
+    kind = choice.kind;
+  }
+  const call = (cmd, ...args) => vscode.commands.executeCommand(cmd, ...args);
+  const doctypes = await call("frappe-lint.listDoctypes", uri);
+  if (!doctypes || !doctypes.length) {
+    vscode.window.showErrorMessage("frappe-lint: no DocTypes found (is the bench's schema available to the language server?).");
+    return;
+  }
+  const dt = await vscode.window.showQuickPick(
+    doctypes.map((d) => ({ label: d.name, description: d.app + (d.child ? " · child table" : ""), detail: d.fields + " fields" })),
+    { matchOnDescription: true, title: "frappe-lint: new " + kind.toUpperCase() + " config -- choose the DocType",
+      placeHolder: "Type to filter; DocTypes of this app come first" });
+  if (!dt) return;
+  const info = await call("frappe-lint.scaffoldInfo", uri, kind, dt.label);
+  if (!info || info.error) {
+    vscode.window.showErrorMessage("frappe-lint: " + ((info && info.error) || "couldn't read that DocType"));
+    return;
+  }
+  const picks = await vscode.window.showQuickPick(
+    info.fields.map((f) => ({ label: f.name, description: f.detail, picked: f.picked })),
+    { canPickMany: true, matchOnDescription: true, title: "frappe-lint: fields for " + dt.label,
+      placeHolder: "Ticked = included. Untick what you don't want, tick extras, Enter to continue" });
+  if (!picks) return;
+  if (!picks.length) {
+    vscode.window.showInformationMessage("frappe-lint: pick at least one field.");
+    return;
+  }
+  const here = new Set(info.taken_here), bench = new Set(info.taken_in_bench);
+  const key = await vscode.window.showInputBox({
+    title: "frappe-lint: name of the new " + kind.toUpperCase() + " config",
+    prompt: "This becomes the `key` callers pass. It must be unique across the whole bench.",
+    value: info.suggested_key,
+    validateInput: (v) => {
+      v = v.trim();
+      if (!v) return "Enter a name";
+      if (!/^[A-Za-z0-9_-]+$/.test(v)) return "Use letters, digits, _ or - only";
+      if (here.has(v)) return "'" + v + "' is already used in this file";
+      if (bench.has(v)) return "'" + v + "' is used by another app; the engine keeps the first config it loads and ignores this one";
+      return null;
+    },
+  });
+  if (!key) return;
+  const edit = await call("frappe-lint.scaffoldEdit", uri, kind, dt.label, key.trim(), picks.map((p) => p.label));
+  if (!edit || edit.error) {
+    vscode.window.showErrorMessage("frappe-lint: " + ((edit && edit.error) || "couldn't build the config"));
+    return;
+  }
+  const target = vscode.Uri.parse(uri);
+  const we = new vscode.WorkspaceEdit();
+  we.replace(target, new vscode.Range(new vscode.Position(edit.start[0], edit.start[1]),
+                                      new vscode.Position(edit.end[0], edit.end[1])), edit.new_text);
+  await vscode.workspace.applyEdit(we);
+  const doc = await vscode.workspace.openTextDocument(target);
+  const ed = await vscode.window.showTextDocument(doc);
+  const at = new vscode.Position(edit.focus[0], 0);
+  ed.selection = new vscode.Selection(at, at);
+  ed.revealRange(new vscode.Range(at, at), vscode.TextEditorRevealType.InCenter);
+  vscode.window.showInformationMessage("frappe-lint: added '" + key.trim() + "'. Set the roles that may call it (see the TODO).");
 }
 
 let explainChannel;
@@ -183,6 +271,21 @@ function registerTypingTrigger(context) {
 }
 
 function activate(context) {
+  // Commands are registered whether or not the server could start, so the palette and any code lens
+  // always find them; each handler says clearly what is wrong if there is no server.
+  const needServer = (fn) => (...args) => {
+    if (!client) {
+      vscode.window.showWarningMessage(
+        "frappe-lint: the language server isn't running (no bench found above this workspace/file, or it failed to start). " +
+        "Open a file inside the bench, or set frappeLint.benchPythonPath / doppioPath.");
+      return undefined;
+    }
+    return fn(...args);
+  };
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.pickFields", needServer(pickFields)));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.explainHere", needServer(explainHere)));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.scaffoldConfig", needServer(scaffoldConfig)));
+
   const resolved = resolveConfig();
   if (!resolved) {
     vscode.window.showWarningMessage(
@@ -192,8 +295,6 @@ function activate(context) {
     return;
   }
   context.subscriptions.push(startClient(resolved));
-  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.pickFields", pickFields));
-  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.explainHere", explainHere));
   registerTypingTrigger(context);
 }
 

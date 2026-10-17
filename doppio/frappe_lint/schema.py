@@ -41,6 +41,11 @@ class FieldMeta:
     options: str = ""        # Link target / Table child doctype / Select choices (newline separated)
     reqd: bool = False
     label: str = ""
+    # form behaviour, used by the scaffold command to pick sensible defaults
+    in_list_view: bool = False
+    in_standard_filter: bool = False
+    read_only: bool = False
+    hidden: bool = False
 
     @property
     def has_column(self) -> bool:
@@ -57,6 +62,11 @@ class DocTypeInfo:
     # fieldname -> FieldMeta. Empty for a schema cache written before this
     # existed; every consumer must cope with a missing entry (see field_meta()).
     meta: dict = field(default_factory=dict)
+    # DocType-level properties (scaffold defaults)
+    title_field: str = ""
+    search_fields: list = field(default_factory=list)
+    sort_field: str = "modified"
+    sort_order: str = "DESC"
 
 
 class SchemaIndex:
@@ -131,7 +141,10 @@ class SchemaIndex:
         data = {
             name: {
                 "fields": sorted(info.fields), "app": info.app, "is_child_table": info.is_child_table,
-                "meta": {fn: [m.fieldtype, m.options, m.reqd, m.label] for fn, m in sorted(info.meta.items())},
+                "meta": {fn: [m.fieldtype, m.options, m.reqd, m.label, m.in_list_view, m.in_standard_filter,
+                              m.read_only, m.hidden] for fn, m in info.meta.items()},
+                "title_field": info.title_field, "search_fields": info.search_fields,
+                "sort_field": info.sort_field, "sort_order": info.sort_order,
             }
             for name, info in self.doctypes.items()
         }
@@ -145,12 +158,18 @@ class SchemaIndex:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         for name, info in data.items():
-            meta = {fn: FieldMeta(fn, v[0] or "Data", v[1] or "", bool(v[2]), v[3] or "")
-                    for fn, v in (info.get("meta") or {}).items() if len(v) >= 4}
+            meta = {}
+            for fn, v in (info.get("meta") or {}).items():
+                if len(v) >= 4:
+                    v = list(v) + [False] * (8 - len(v))
+                    meta[fn] = FieldMeta(fn, v[0] or "Data", v[1] or "", bool(v[2]), v[3] or "",
+                                         bool(v[4]), bool(v[5]), bool(v[6]), bool(v[7]))
             idx.doctypes[name] = DocTypeInfo(
                 name=name, fields=set(info.get("fields", [])),
                 app=info.get("app", ""), json_path="<cache>",
                 is_child_table=bool(info.get("is_child_table")), meta=meta,
+                title_field=info.get("title_field", ""), search_fields=list(info.get("search_fields", [])),
+                sort_field=info.get("sort_field", "modified"), sort_order=info.get("sort_order", "DESC"),
             )
         return idx
 
@@ -176,7 +195,8 @@ class SchemaIndex:
                     fieldnames.add(f["fieldname"])
                     meta[f["fieldname"]] = FieldMeta(
                         f["fieldname"], f.get("fieldtype") or "Data", f.get("options") or "",
-                        bool(f.get("reqd")), f.get("label") or "")
+                        bool(f.get("reqd")), f.get("label") or "", bool(f.get("in_list_view")),
+                        bool(f.get("in_standard_filter")), bool(f.get("read_only")), bool(f.get("hidden")))
             rel = os.path.relpath(path, apps_root)
             app = rel.split(os.sep)[0]
             idx.doctypes[name] = DocTypeInfo(
@@ -186,6 +206,10 @@ class SchemaIndex:
                 json_path=path,
                 is_child_table=bool(data.get("istable")),
                 meta=meta,
+                title_field=data.get("title_field") or "",
+                search_fields=[x.strip() for x in (data.get("search_fields") or "").split(",") if x.strip()],
+                sort_field=data.get("sort_field") or "modified",
+                sort_order=(data.get("sort_order") or "DESC").upper(),
             )
         idx._merge_custom_field_fixtures(apps_root)
         return idx

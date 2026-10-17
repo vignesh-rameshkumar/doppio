@@ -61,6 +61,10 @@ class Issue:
     node: ast.AST
     message: str
     fix: str | None = None
+    # Machine-readable description of the mechanical fix, if there is one. fixes.py turns it into
+    # a text edit. {"fix_kind": "replace_string" | "delete_pair" | "delete_elt" | "literal" |
+    # "wrap_list" | "insert_key" | "move_key_up" | "append_list" | "factory_message", ...nodes/values}
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -181,8 +185,8 @@ class ConfigWalker:
         return self.issues
 
     # ------------------------------------------------------------ helpers
-    def _add(self, rule_id, node, message, fix=None):
-        self.issues.append(Issue(rule_id, node, message, fix))
+    def _add(self, rule_id, node, message, fix=None, **meta):
+        self.issues.append(Issue(rule_id, node, message, fix, meta))
 
     def _doctype_of(self, d: ast.Dict) -> str | None:
         _, v = _dict_get(d, "doctype")
@@ -236,22 +240,24 @@ class ConfigWalker:
                 if node.get("allow_unknown"):
                     continue
                 if node.get("strict_keys"):
-                    self._strict_key(name, k, keys, rel_path)
+                    self._strict_key(name, k, keys, rel_path, d)
                 else:
-                    self._unknown_key(name, k, keys, is_root, rel_path)
+                    self._unknown_key(name, k, keys, is_root, rel_path, v, d)
                 continue
             if is_root and not C.applies_to(kn, self.kind):
                 other = " and ".join(a.upper() for a in kn.get("applies", [])) or "other"
                 self._add(WRONG_SECTION, k,
                           f"'{name}' only applies to {other} configs, and this is a {self.kind.upper()} config "
-                          f"(the API Engine ignores it here)")
+                          f"(the API Engine ignores it here)",
+                          fix_kind="delete_pair", key=k, value=v,
+                          title=f"Remove '{name}' (only used by {other} configs)")
                 continue
             self._value(v, kn, scope, rel_path + (name,), k)
 
         if not dynamic:
             self._required(d, node, present, anchor, scope, is_root)
 
-    def _strict_key(self, name: str, key_node: ast.AST, keys: dict, rel_path: tuple):
+    def _strict_key(self, name: str, key_node: ast.AST, keys: dict, rel_path: tuple, container: ast.Dict | None = None):
         """Objects whose key set the ENGINE itself validates at load (custom_messages):
         an unknown key makes the engine reject the whole config, so it is an error."""
         allowed = [k for k in keys if C.applies_to(keys[k], self.kind)]
@@ -264,15 +270,25 @@ class ConfigWalker:
         sug = C.nearest_known_key(name, allowed)
         if sug:
             msg += f" (did you mean '{sug}'?)"
-        self._add(BAD_VALUE, key_node, msg, sug)
+        meta = {}
+        if sug and not (container is not None and _dict_get(container, sug)[0] is not None):
+            meta = {"fix_kind": "replace_string", "target": key_node, "new": sug, "title": f"Change '{name}' to '{sug}'"}
+        self._add(BAD_VALUE, key_node, msg, sug, **meta)
 
-    def _unknown_key(self, name: str, key_node: ast.AST, keys: dict, is_root: bool = True, rel_path: tuple = ()):
+    def _unknown_key(self, name: str, key_node: ast.AST, keys: dict, is_root: bool = True, rel_path: tuple = (),
+                     value_node: ast.AST | None = None, container: ast.Dict | None = None):
         root_keys = self.contract["root"]["keys"]
         if not is_root and name in root_keys and C.applies_to(root_keys[name], self.kind):
             where = ".".join(map(str, rel_path)) or "this object"
+            root_has = _dict_get(self.entry.node, name)[0] is not None
+            meta = {} if value_node is None else (
+                {"fix_kind": "delete_pair", "key": key_node, "value": value_node,
+                 "title": f"Remove '{name}' (the config already has its own)"} if root_has else
+                {"fix_kind": "move_key_up", "key": key_node, "value": value_node, "root": self.entry.node,
+                 "name": name, "title": f"Move '{name}' up to the top level of the config"})
             self._add(WRONG_SECTION, key_node,
                       f"'{name}' is a top-level config key, but it is inside '{where}', where the API Engine "
-                      f"ignores it -- move it up to the config's own level", name)
+                      f"ignores it -- move it up to the config's own level", name, **meta)
             return
         fk = C.factory_keyword(self.contract, name)
         if fk is not None:
@@ -283,20 +299,40 @@ class ConfigWalker:
             else:
                 msg = f"'{name}' is a Factory (v1) keyword with no API Engine equivalent -- {fk['note']}"
             fix = replacement if replacement and re.fullmatch(r"[a-z_]+", replacement) else None
-            self._add(FACTORY_KEY, key_node, msg, fix)
+            meta = {}
+            if fix and container is not None and _dict_get(container, fix)[0] is not None:
+                msg += f" (this entry already has '{fix}', so just delete '{name}')"
+                meta = {"fix_kind": "delete_pair", "key": key_node, "value": value_node,
+                        "title": f"Remove '{name}' (already has '{fix}')"} if value_node is not None else {}
+            elif fix:
+                meta = {"fix_kind": "replace_string", "target": key_node, "new": fix, "title": f"Rename '{name}' to '{fix}'"}
+            elif name in ("success_message", "error_message") and value_node is not None and container is not None:
+                meta = {"fix_kind": "factory_message", "key": key_node, "value": value_node, "dict": container,
+                        "name": name, "config_kind": self.kind,
+                        "title": f"Convert '{name}' to custom_messages"}
+            elif not replacement and value_node is not None:
+                meta = {"fix_kind": "delete_pair", "key": key_node, "value": value_node,
+                        "title": f"Remove '{name}' (no API Engine equivalent)"}
+            self._add(FACTORY_KEY, key_node, msg, fix, **meta)
             return
         applicable = [k for k, kn in keys.items() if C.applies_to(kn, self.kind) and not kn.get("internal")]
-        suggestion = C.nearest_known_key(name, applicable)
-        hint = (self.contract.get("likely_meant") or {}).get(name)
+        hint = (self.contract.get("likely_meant") or {}).get(name)   # curated knowledge beats fuzzy matching
         msg = f"unknown key '{name}'"
-        if suggestion:
-            msg += f" (did you mean '{suggestion}'?)"
-        elif hint and hint["use"] in keys:
-            msg += f" -- {hint['note']}"
+        if hint and hint["use"] in keys:
             suggestion = hint["use"]
+            msg += f" -- {hint['note']}"
         else:
-            msg += " -- the API Engine ignores keys it doesn't know"
-        self._add(UNKNOWN_KEY, key_node, msg, suggestion)
+            suggestion = C.nearest_known_key(name, applicable)
+            msg += (f" (did you mean '{suggestion}'?)" if suggestion
+                    else " -- the API Engine ignores keys it doesn't know")
+        meta = {}
+        if suggestion and not (container is not None and _dict_get(container, suggestion)[0] is not None):
+            meta = {"fix_kind": "replace_string", "target": key_node, "new": suggestion,
+                    "title": f"Change '{name}' to '{suggestion}'"}
+        elif suggestion:
+            msg += f" ('{suggestion}' is already set in this entry)"
+            suggestion = None
+        self._add(UNKNOWN_KEY, key_node, msg, suggestion, **meta)
 
     def _required(self, d, node, present, anchor, scope, is_root):
         for req in node.get("required") or []:
@@ -307,8 +343,11 @@ class ConfigWalker:
                 continue
             if when == "fields_required" and not self._fields_required(present):
                 continue
+            default = {"roles": "[]", "doctype": '""', "fields": "[]"}.get(key, "None")
             self._add(MISSING_KEY, anchor, f"config is missing required key '{key}'"
-                      + (self._missing_hint(key, when)))
+                      + (self._missing_hint(key, when)),
+                      fix_kind="insert_key", dict=d, key_name=key, value_text=default,
+                      title=f'Add "{key}": {default}')
 
     def _doctype_required(self, present) -> bool:
         if self.kind == "post":
@@ -363,7 +402,9 @@ class ConfigWalker:
     def _list(self, v, node, scope, rel_path):
         if not isinstance(v, (ast.List, ast.Tuple)):
             if self._is_literal(v):
-                self._add(WRONG_TYPE, v, f"'{rel_path[-1]}' must be a list")
+                meta = {"fix_kind": "wrap_list", "target": v, "title": "Wrap in a list"} \
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str) else {}
+                self._add(WRONG_TYPE, v, f"'{rel_path[-1]}' must be a list", **meta)
             return
         item = node.get("item") or {"type": "any"}
         seen = {}
@@ -373,7 +414,8 @@ class ConfigWalker:
             s = _const_str(e)
             if s is not None:
                 if s in seen:
-                    self._add(DUPLICATE_ENTRY, e, f"'{s}' is listed twice in '{rel_path[-1]}'")
+                    self._add(DUPLICATE_ENTRY, e, f"'{s}' is listed twice in '{rel_path[-1]}'",
+                              fix_kind="delete_elt", target=e, title=f"Remove the duplicate '{s}'")
                 seen[s] = e
 
     def _scalar(self, v, node, scope, rel_path):
@@ -381,12 +423,26 @@ class ConfigWalker:
         name = rel_path[-1] if rel_path else "value"
         if t == "bool":
             if isinstance(v, ast.Constant) and not isinstance(v.value, bool):
-                self._add(WRONG_TYPE, v, f"'{name}' must be a boolean (True or False)")
+                meta = {}
+                raw = v.value
+                if raw in (0, 1) and not isinstance(raw, str):
+                    new = "True" if raw == 1 else "False"
+                elif isinstance(raw, str) and raw.strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+                    new = "True" if raw.strip().lower() in ("true", "1", "yes") else "False"
+                else:
+                    new = None
+                if new:
+                    meta = {"fix_kind": "literal", "target": v, "text": new, "title": f"Change to {new}"}
+                self._add(WRONG_TYPE, v, f"'{name}' must be a boolean (True or False)", **meta)
             return
         if t == "int":
             if isinstance(v, ast.Constant):
                 if isinstance(v.value, bool) or not isinstance(v.value, int):
-                    self._add(WRONG_TYPE, v, f"'{name}' must be an integer")
+                    meta = {}
+                    if isinstance(v.value, str) and v.value.strip().isdigit():
+                        meta = {"fix_kind": "literal", "target": v, "text": str(int(v.value.strip())),
+                                "title": f"Change to {int(v.value.strip())}"}
+                    self._add(WRONG_TYPE, v, f"'{name}' must be an integer", **meta)
                 elif "min" in node and v.value < node["min"]:
                     self._add(BAD_VALUE, v, f"'{name}' must be >= {node['min']}")
             return
@@ -433,7 +489,8 @@ class ConfigWalker:
             msg = f"{doctype} has no field '{base}' (in {'.'.join(map(str, rel_path))})"
             if sug:
                 msg += f" (did you mean '{sug}'?)"
-            self._add(UNKNOWN_REF, v, msg, sug)
+            meta = {"fix_kind": "replace_string", "target": v, "new": sug, "title": f"Change '{base}' to '{sug}'"} if sug else {}
+            self._add(UNKNOWN_REF, v, msg, sug, **meta)
             return
         if not self.schema.has_field(doctype, base):
             return
@@ -443,7 +500,8 @@ class ConfigWalker:
                 else f"a {meta.fieldtype} (layout only)"
             hint = " -- use child_tables / related_parents for its rows" if meta.fieldtype in ("Table", "Table MultiSelect") else ""
             self._add(NO_COLUMN, v, f"{doctype}.{base} is {what} and has no database column, so it cannot be "
-                                    f"selected{hint}")
+                                    f"selected{hint}",
+                      fix_kind="delete_elt", target=v, title=f"Remove '{base}' from the list")
         if node.get("field_filter") == "date" and meta is not None and meta.fieldtype not in _DATE_TYPES \
                 and base not in ("creation", "modified"):
             self._add(DATE_FIELD_TYPE, v, f"'{base}' is a {meta.fieldtype} field, not a Date/Datetime; "
@@ -506,8 +564,11 @@ class ConfigWalker:
             self._add(UNKNOWN_REF, key_node, f"child_tables key '{name}' is a {meta.fieldtype} field of {parent_dt}, "
                                              f"not a Table field")
         elif meta is not None and child_dt and meta.options and child_dt != meta.options:
+            dv = _dict_get(val, "doctype")[1]
             self._add(UNKNOWN_REF, key_node, f"'{name}' holds {meta.options} rows, but this entry says "
-                                             f"doctype '{child_dt}'", meta.options)
+                                             f"doctype '{child_dt}'", meta.options,
+                      **({"fix_kind": "replace_string", "target": dv, "new": meta.options,
+                          "title": f"Change doctype to '{meta.options}'"} if dv is not None else {}))
         if child_dt is None and meta is not None and meta.options:
             return meta.options   # fall back to the Table field's own child doctype
         return None
@@ -539,6 +600,10 @@ class ConfigWalker:
             return
         _, fields_node = _dict_get(d, "fields")
         fields = _literal_str_list(fields_node)
+        _, roles_node = _dict_get(d, "roles")
+        if isinstance(roles_node, (ast.List, ast.Tuple)) and not roles_node.elts:
+            self._add(BAD_VALUE, roles_node, "'roles' must list at least one role -- the API Engine skips a config "
+                                             "with no roles, so this endpoint would not exist")
 
         # related_parents[].link_field must be one of this config's own fields
         _, rp = _dict_get(d, "related_parents")
@@ -552,7 +617,8 @@ class ConfigWalker:
                     self._add(LINK_NOT_IN_FIELDS, lv,
                               f"related_parents link_field '{link}' is not in this config's `fields`: the join key "
                               f"is never selected, so the related data silently comes back empty",
-                              link)
+                              link, fix_kind="append_list", list_node=fields_node, names=[link],
+                              title=f"Add '{link}' to fields")
         # alias consistency (same rules the engine's validator enforces at load)
         if entry.kind == "get":
             self._alias_check(d, "alias", fields)
@@ -574,7 +640,9 @@ class ConfigWalker:
                     self._add(LOOKUP_HAZARD, sk,
                               "filters.static is also a LOOKUP condition: a request that doesn't identify a document "
                               "(no `name` / optional filter) updates the FIRST record matching it instead of creating one. "
-                              "Pass `name`, or set allow_create/use a resolver for fixed values")
+                              "Pass `name`, or set allow_create/use a resolver for fixed values",
+                              fix_kind="insert_key", dict=d, key_name="allow_create", value_text="False",
+                              title='Add "allow_create": False (update-only)')
 
     def _alias_check(self, d: ast.Dict, key: str, declared: list[str] | None):
         _, alias = _dict_get(d, key)

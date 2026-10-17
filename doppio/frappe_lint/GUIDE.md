@@ -94,6 +94,19 @@ list of the fields not yet in that list (main, related-parent and child-table li
 ones you tick in one go. If suggestions ever don't appear, run **`frappe-lint: Why no suggestions here?`**
 from the command palette; it says why for that exact spot.
 
+**Quick fixes.** Click the lightbulb (or Ctrl+.) on a finding for a one-click fix when the right answer is
+mechanical: change a typo'd key or field name to the suggestion, rename or convert a Factory keyword
+(`rate_per_minute` → `rate_limit`, `success_message` → `custom_messages`), remove a key the engine ignores,
+`1` → `True`, `"10"` → `10`, wrap a lone string in a list, add a missing key, move a misplaced key up, add
+the join key to `fields`, drop a Table field or a duplicate. Fixes that need judgement (a resolver written as
+call syntax, a `date_field` that isn't a date) get a message and no button.
+
+**New config from a DocType.** Above every `GET_CONFIGS = {` / `POST_CONFIGS = {` is a
+`New GET config from DocType…` lens (also in the command palette). Pick the DocType, tick the fields
+(pre-ticked from the DocType's list view / required fields), name it; a complete entry is inserted in the
+file's style with the cursor on `roles`, which is a deliberately narrow `["System Manager"]` placeholder, not a
+guess. The name is checked against the file and the whole bench (a duplicate key is silently ignored by the engine).
+
 ### Showing only some rules
 
 ```bash
@@ -245,7 +258,7 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
 | `FRP-CFG010` | warn | B | A key the API Engine doesn't know (a typo, or a leftover). The engine ignores unknown keys silently. | Use the suggested key, or delete it. |
 | `FRP-CFG011` | warn | B | A legacy Factory (v1) keyword (`success_message`, `error_message`, `child_table`, `parent_field`, `is_single`, `rate_per_minute`, `fast_mode`, `validations`...). The API Engine ignores it. | Replace it as the message says (e.g. `custom_messages`, `child_tables`, `rate_limit`), or delete it. |
 | `FRP-CFG012` | error | B | A config value of the wrong type, e.g. `"flat_payload": 1`, a string where a list is required. The engine rejects the whole config. | Use the right type (`True`/`False`, a list, an int). |
-| `FRP-CFG013` | error | B | A value outside what its key allows: `limit` below 1, `sort_order` not ASC/DESC, a custom message over 500 characters. | Use a value the key accepts. |
+| `FRP-CFG013` | error | B | A value outside what its key allows: `limit` below 1, `sort_order` not ASC/DESC, a custom message over 500 characters, an empty `roles` list (the engine skips the config). | Use a value the key accepts; list at least one role. |
 | `FRP-CFG014` | error | B | A required key is missing: `roles`, or `doctype`/`fields` on a config that isn't computed-only (GET) or hook-only (POST). The engine skips the config, so the endpoint doesn't exist. | Add the key, or make the config genuinely computed-only / hook-only. |
 | `FRP-CFG015` | warn | B | A real key in the wrong place: a GET-only key in a POST config (or the reverse), or a top-level key nested inside `filters` / a related entry, e.g. `"limit": 1` inside `filters`. The engine ignores it there. | Move it to the level the message names. |
 | `FRP-CFG016` | error | B | A `related_parents[].link_field` that isn't in the config's own `fields`. The join key is never selected, so related data silently comes back empty. | Add the link field to `fields` (it will appear in the response). |

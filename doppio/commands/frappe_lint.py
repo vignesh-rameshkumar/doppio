@@ -181,9 +181,11 @@ def lint_selftest():
     from doppio.frappe_lint.selftest_completion import main as run_completion_test
     from doppio.frappe_lint.selftest_config_parity import main as run_parity_test
     from doppio.frappe_lint.selftest_contract import main as run_contract_test
+    from doppio.frappe_lint.selftest_fixes import main as run_fixes_test
+    from doppio.frappe_lint.selftest_scaffold import main as run_scaffold_test
     results = [run_fixtures(_apps_root()), run_baseline_test(), run_vsix_test(), run_docs_test(),
                run_rule_filter_test(), run_contract_test(_apps_root()), run_completion_test(_apps_root()),
-               run_parity_test(_apps_root())]
+               run_parity_test(_apps_root()), run_fixes_test(_apps_root()), run_scaffold_test(_apps_root())]
     sys.exit(1 if any(results) else 0)
 
 

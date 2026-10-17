@@ -2,8 +2,8 @@
   "name": "frappe-lint",
   "displayName": "frappe-lint",
   "publisher": "doppio",
-  "description": "Live diagnostics and API Engine config authoring (completion, field picker) from frappe-lint (bench lint-lsp) for Frappe apps.",
-  "version": "0.2.0",
+  "description": "Live diagnostics, quick fixes and API Engine config authoring (completion, field picker, scaffold) from frappe-lint for Frappe apps.",
+  "version": "0.3.1",
   "engines": {
     "vscode": "^1.75.0"
   },
@@ -38,6 +38,10 @@
       {
         "command": "frappeLint.explainHere",
         "title": "frappe-lint: Why no suggestions here?"
+      },
+      {
+        "command": "frappeLint.scaffoldConfig",
+        "title": "frappe-lint: New API config from DocType\u2026"
       }
     ]
   },

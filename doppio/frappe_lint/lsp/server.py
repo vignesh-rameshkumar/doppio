@@ -78,6 +78,8 @@ from pygls.lsp.server import LanguageServer
 from pygls.uris import to_fs_path
 
 from doppio.frappe_lint import completion as _completion
+from doppio.frappe_lint import fixes as _fixes
+from doppio.frappe_lint import scaffold as _scaffold
 from doppio.frappe_lint.baseline import load_baseline, portable_key
 from doppio.frappe_lint.cli import get_bench_apps_root
 from doppio.frappe_lint.config import LintConfig
@@ -281,6 +283,7 @@ def _to_lsp_diagnostics(diags, source: str) -> list[types.Diagnostic]:
             severity=_SEVERITY_MAP.get(d.severity, types.DiagnosticSeverity.Warning),
             source="frappe-lint",
             code=d.rule_id,
+            data={"fix": d.fix} if d.fix else None,
         ))
     return out
 
@@ -386,6 +389,28 @@ def did_close(ls: LanguageServer, params: types.DidCloseTextDocumentParams) -> N
 
 _roles_cache: list | None = None
 
+# The language server always runs the repo's current code, but the VS Code extension is a separate,
+# installed copy that only changes when it is reinstalled. Code lenses name commands that live in the
+# extension, so a stale extension would show buttons that fail with "command not found". The client
+# therefore reports its version at initialize, and lenses are only offered to a client new enough to
+# own their commands. Bump this when a lens / command is added that an older extension doesn't have.
+MIN_CLIENT_VERSION_FOR_LENSES = (0, 3, 1)   # 0.3.0 had the commands but did not report its version
+_client_version: tuple | None = None
+
+
+def _parse_version(text) -> tuple | None:
+    try:
+        return tuple(int(x) for x in str(text).split(".")[:3])
+    except (TypeError, ValueError):
+        return None
+
+
+@server.feature(types.INITIALIZE)
+def initialize(ls: LanguageServer, params: types.InitializeParams) -> None:
+    global _client_version
+    opts = params.initialization_options
+    _client_version = _parse_version(opts.get("clientVersion") if isinstance(opts, dict) else None)
+
 _ITEM_KIND = {
     "key": types.CompletionItemKind.Property, "field": types.CompletionItemKind.Field,
     "doctype": types.CompletionItemKind.Class, "function": types.CompletionItemKind.Function,
@@ -464,13 +489,29 @@ def code_lens(ls: LanguageServer, params: types.CodeLensParams):
     doc = ls.workspace.get_text_document(uri)
     if "_CONFIGS" not in doc.source:
         return []
+    if _client_version is None or _client_version < MIN_CLIENT_VERSION_FOR_LENSES:
+        # A stale (or version-less) extension can't run our lens commands. Say so once, clearly; the
+        # click reloads the window, which is the step that follows `bench lint-vscode-install`.
+        return [types.CodeLens(
+            range=types.Range(start=types.Position(line=0, character=0), end=types.Position(line=0, character=1)),
+            command=types.Command(
+                title="$(warning) frappe-lint: your VS Code extension is out of date. Run `bench lint-vscode-install`, "
+                      "then click here to reload the window",
+                command="workbench.action.reloadWindow"))]
     try:
         lists = _completion.field_lists(doc.source, _get_schema(ls, to_fs_path(uri) or uri))
+        containers = _scaffold.container_lenses(doc.source)
     except Exception as exc:
         ls.window_log_message(types.LogMessageParams(
             type=types.MessageType.Error, message=f"frappe-lint: code lens failed: {exc!r}"))
         return []
-    return [types.CodeLens(
+    add_lenses = [types.CodeLens(
+        range=types.Range(start=types.Position(line=c["line"], character=0),
+                          end=types.Position(line=c["line"], character=1)),
+        command=types.Command(title=f"$(add) New {c['kind'].upper()} config from DocType…",
+                              command="frappeLint.scaffoldConfig", arguments=[uri, c["kind"]]))
+        for c in containers]
+    return add_lenses + [types.CodeLens(
         range=types.Range(start=types.Position(line=d["line"], character=d["character"]),
                           end=types.Position(line=d["line"], character=d["character"] + 1)),
         command=types.Command(title=f"$(checklist) Pick fields… · {d['doctype']}",
@@ -482,6 +523,90 @@ def code_lens(ls: LanguageServer, params: types.CodeLensParams):
 def _args(args):
     """pygls hands command arguments either spread or as one list, depending on version."""
     return list(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else list(args)
+
+
+# ---- quick fixes (lightbulb)
+def _overlap(a: types.Range, b: types.Range) -> bool:
+    return not ((a.end.line, a.end.character) < (b.start.line, b.start.character)
+                or (b.end.line, b.end.character) < (a.start.line, a.start.character))
+
+
+def _as_action(uri: str, source: str, fx, context_diags) -> types.CodeAction:
+    edits = [types.TextEdit(
+        range=types.Range(start=types.Position(line=e["start"][0], character=e["start"][1]),
+                          end=types.Position(line=e["end"][0], character=e["end"][1])),
+        new_text=e["new_text"]) for e in _fixes.to_positions(source, fx)]
+    first = edits[0].range if edits else None
+    matching = [d for d in context_diags if d.code == fx.rule_id and first is not None
+                and _overlap(d.range, types.Range(start=first.start, end=first.end))] or \
+               [d for d in context_diags if d.code == fx.rule_id]
+    return types.CodeAction(
+        title=fx.title, kind=types.CodeActionKind.QuickFix, diagnostics=matching or None,
+        is_preferred=fx.preferred or None, edit=types.WorkspaceEdit(changes={uri: edits}))
+
+
+@server.feature(types.TEXT_DOCUMENT_CODE_ACTION,
+                types.CodeActionOptions(code_action_kinds=[types.CodeActionKind.QuickFix]))
+def code_action(ls: LanguageServer, params: types.CodeActionParams):
+    """One-click fixes for config findings: did-you-mean, rename/convert/remove Factory keywords,
+    True/False and number literals, wrap a lone string in a list, add a missing key, move a misplaced
+    key up, add the join key to `fields`, drop a Table field, drop a duplicate. Only offered when the
+    right answer is mechanical -- see fixes.py."""
+    wanted = params.context.only
+    if wanted and not any(str(k).startswith("quickfix") for k in wanted):
+        return []
+    uri = params.text_document.uri
+    source = ls.workspace.get_text_document(uri).source
+    if "_CONFIGS" not in source:
+        return []
+    try:
+        schema = _get_schema(ls, to_fs_path(uri) or uri)
+        r = params.range
+        found = _fixes.fixes_in_range(source, (r.start.line, r.start.character), (r.end.line, r.end.character), schema)
+        diags = list(params.context.diagnostics or [])
+        for d in diags:                       # CFG001-003: the did-you-mean rides on the diagnostic
+            data = d.data if isinstance(d.data, dict) else {}
+            found += _fixes.fixes_for_diagnostic(
+                source, (d.range.start.line, d.range.start.character), (d.range.end.line, d.range.end.character),
+                d.code, data.get("fix"))
+    except Exception as exc:
+        ls.window_log_message(types.LogMessageParams(
+            type=types.MessageType.Error, message=f"frappe-lint: quick fix failed: {exc!r}"))
+        return []
+    seen, actions = set(), []
+    for fx in found:
+        k = (fx.title, tuple(fx.edits))
+        if k not in seen:
+            seen.add(k)
+            actions.append(_as_action(uri, source, fx, diags))
+    return actions
+
+
+# ---- scaffold: "New config from DocType..."
+@server.command("frappe-lint.listDoctypes")
+def list_doctypes(ls: LanguageServer, *args):
+    uri = _args(args)[0]
+    return _scaffold.list_doctypes(_get_schema(ls, to_fs_path(uri) or uri), to_fs_path(uri) or "")
+
+
+@server.command("frappe-lint.scaffoldInfo")
+def scaffold_info(ls: LanguageServer, *args):
+    uri, kind, doctype = _args(args)[:3]
+    try:
+        return _scaffold.scaffold_info(ls.workspace.get_text_document(uri).source,
+                                       _get_schema(ls, to_fs_path(uri) or uri), kind, doctype, get_bench_apps_root())
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@server.command("frappe-lint.scaffoldEdit")
+def scaffold_edit(ls: LanguageServer, *args):
+    uri, kind, doctype, key, fields = _args(args)[:5]
+    try:
+        return _scaffold.scaffold_edit(ls.workspace.get_text_document(uri).source,
+                                       _get_schema(ls, to_fs_path(uri) or uri), kind, doctype, key, list(fields))
+    except ValueError as exc:
+        return {"error": str(exc)}
 
 
 @server.command("frappe-lint.fieldCandidates")
