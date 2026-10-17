@@ -3,6 +3,10 @@
 AST-based, schema-aware static checks for Frappe apps. Ships as part of
 `doppio`, exposed as `bench lint*` commands.
 
+**Writing app code? Start with [GUIDE.md](GUIDE.md)** -- setup, what each
+severity means, do/don't, and the full rule catalog. This README is the
+maintainer's side: design decisions, performance numbers, CI and editor internals.
+
 ## Run it
 
 ```bash

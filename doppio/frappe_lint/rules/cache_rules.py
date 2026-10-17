@@ -46,7 +46,8 @@ class CacheWriteWithoutInvalidation(FrappeRule):
                 continue
             readable = shape.replace(WILDCARD, "<dynamic>")
             msg = (f"cache write '{readable}' has no TTL and no matching "
-                   f"delete_value()/.delete() found anywhere in the project")
+                   f"delete_value()/.delete() found anywhere in the project -- add "
+                   f"expires_in_sec=..., or delete the key where its data changes")
             self.findings.append(self.ctx.diag(node, msg, self.rule_id, self.default_severity))
         return self.findings
 

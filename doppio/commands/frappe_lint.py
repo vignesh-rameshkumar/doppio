@@ -33,13 +33,27 @@ def _apps_root():
 @click.option("--fail-on", type=click.Choice(["new_only", "all"]), default="new_only",
               help="'new_only' (default) gates CI on violations not already in the baseline. "
                    "'all' gates on every error, including baselined debt.")
+@click.option("--rule", "rules", multiple=True, metavar="CATEGORY_OR_ID",
+              help="Show only these rules: a category (PERF) or a rule ID (PERF04 or FRP-PERF04). "
+                   "Comma- or slash-separate several (--rule PERF/SEC001) or repeat the flag; "
+                   "case and zero-padding don't matter (perf004 = PERF04). The exit code reflects "
+                   "only the rules shown.")
 @click.option("--no-baseline", is_flag=True, help="Ignore the baseline file; show every finding as new.")
 @click.option("--show-baselined", is_flag=True, help="Also print findings already in the baseline.")
-def lint(app, subpath, fmt, fail_on, no_baseline, show_baselined):
+def lint(app, subpath, fmt, fail_on, rules, no_baseline, show_baselined):
     """Lint an installed app's Python code with frappe-lint."""
     from doppio.frappe_lint.baseline import load_baseline, split_baselined
-    from doppio.frappe_lint.cli import resolve_app_paths, run_check, print_report, require_apps_root
+    from doppio.frappe_lint.cli import (
+        RuleSelectorError, filter_by_rules, parse_rule_selectors, print_report,
+        require_apps_root, resolve_app_paths, run_check,
+    )
     from doppio.frappe_lint.config import LintConfig
+
+    try:
+        selectors = parse_rule_selectors(rules, _rules_dir())   # fail fast, before the slow part
+    except RuleSelectorError as exc:
+        click.echo(f"--rule: {exc}", err=True)
+        sys.exit(2)
 
     apps_root = require_apps_root(_apps_root())
     locations = resolve_app_paths(app, apps_root)
@@ -49,11 +63,15 @@ def lint(app, subpath, fmt, fail_on, no_baseline, show_baselined):
 
     scan_path = os.path.join(locations["app_root"], subpath) if subpath else locations["scan_path"]
     config = LintConfig.load(locations["config"])
-    diags = run_check([scan_path], apps_root, config, _rules_dir(), locations["schema_cache"])
+    all_diags = run_check([scan_path], apps_root, config, _rules_dir(), locations["schema_cache"])
+    diags = filter_by_rules(all_diags, selectors)
 
     baseline_keys = set() if no_baseline else load_baseline(locations["baseline"])
     new, baselined = split_baselined(diags, baseline_keys, locations["baseline"])
     print_report(diags, new, baselined, show_baselined, sys.stdout.isatty(), fmt)
+    if selectors:   # stderr, so --format json on stdout stays valid JSON
+        click.echo(f"(--rule: showing {len(diags)} of {len(all_diags)} findings; the other "
+                   f"{len(all_diags) - len(diags)} are from rules you didn't select)", err=True)
 
     gate = diags if fail_on == "all" else new
     if any(d.severity == "error" for d in gate):
@@ -100,34 +118,68 @@ def lint_schema(app):
 
 
 @click.command("lint-rules")
-def lint_rules():
-    """Show every active rule: Tier B (Python) and Tier A (YAML, hot-reloaded from rules.d/)."""
-    import doppio.frappe_lint.rules  # noqa: F401  (import registers all Tier-B rules)
-    from doppio.frappe_lint.engine import registered_rules
-    from doppio.frappe_lint.yaml_engine import load_yaml_rules
+@click.argument("selector", required=False, metavar="[CATEGORY_OR_ID]")
+def lint_rules(selector):
+    """What each rule flags and how to fix it, grouped by category. Give a
+    category (PERF) or a rule ID (PERF04, FRP-PERF04) to see only those --
+    the same selectors `bench lint --rule` takes. The text comes from the
+    catalog in frappe_lint/GUIDE.md, which `bench lint-selftest` keeps in
+    sync with the real rules."""
+    import textwrap
 
-    rules_dir = _rules_dir()
-    click.echo("Tier B (Python):")
-    for cls in registered_rules():
-        doc = cls.__doc__.strip().splitlines()[0] if cls.__doc__ else ""
-        click.echo(f"  {cls.rule_id:14} {cls.default_severity:6} {doc}")
-    click.echo("\nTier A (YAML, rules.d/ -- drop a file here to add one, no restart needed):")
-    for r in load_yaml_rules(rules_dir):
-        click.echo(f"  {r.id:14} {r.severity:6} {r.message}  [{os.path.basename(r.source_file)}]")
+    import doppio.frappe_lint.rules  # noqa: F401  (import registers all Tier-B rules)
+    from doppio.frappe_lint.cli import RuleSelectorError, matches_selectors, parse_rule_selectors
+    from doppio.frappe_lint.engine import registered_rules
+    from doppio.frappe_lint.rule_catalog import GUIDE_PATH, load_catalog
+
+    try:
+        selectors = parse_rule_selectors([selector] if selector else [], _rules_dir())
+    except RuleSelectorError as exc:
+        click.echo(f"{exc}", err=True)
+        sys.exit(2)
+
+    try:
+        rows = load_catalog()
+    except OSError:
+        click.echo(f"(couldn't read {GUIDE_PATH}; showing registered rules only)", err=True)
+        rows = []
+
+    wrap = lambda label, text: textwrap.fill(  # noqa: E731
+        text, width=100, initial_indent=f"      {label:<8}", subsequent_indent=" " * 14)
+
+    documented = {r.rule_id for r in rows}
+    shown = [r for r in rows if not selectors or matches_selectors(r.rule_id, selectors)]
+    category = None
+    for row in shown:
+        if row.category != category:
+            category = row.category
+            click.echo(f"{category}\n")
+        click.echo(f"  {row.rule_id:<13} {row.severity:<6} tier {row.tier}")
+        click.echo(wrap("Flags:", row.flags.replace("`", "")))
+        click.echo(wrap("Fix:", row.fix.replace("`", "")))
+        click.echo()
+    undocumented = [c.rule_id for c in registered_rules() if c.rule_id not in documented
+                    and (not selectors or matches_selectors(c.rule_id, selectors))]
+    if undocumented:
+        click.echo(f"Registered but not in GUIDE.md yet: {', '.join(undocumented)}", err=True)
+    click.echo(f"{len(shown)} rule(s). Severity: error fails CI (if new), warn and info don't. "
+               f"Full guide: {GUIDE_PATH}")
 
 
 @click.command("lint-selftest")
 def lint_selftest():
     """Run the bad.py/good.py fixture pairs shipped with every rule -- the
     check that stops a rule shipping with an unverified false-positive rate
-    -- plus the baseline-portability and VS Code packaging regression tests."""
+    -- plus the baseline-portability, VS Code packaging, docs-catalog and
+    --rule selector regression tests."""
     from doppio.frappe_lint.fixtures.run_fixture_tests import main as run_fixtures
     from doppio.frappe_lint.selftest_baseline import main as run_baseline_test
+    from doppio.frappe_lint.selftest_docs import main as run_docs_test
+    from doppio.frappe_lint.selftest_rule_filter import main as run_rule_filter_test
     from doppio.frappe_lint.selftest_vsix import main as run_vsix_test
-    fixtures_rc = run_fixtures(_apps_root())
-    baseline_rc = run_baseline_test()
-    vsix_rc = run_vsix_test()
-    sys.exit(1 if (fixtures_rc or baseline_rc or vsix_rc) else 0)
+    results = [run_fixtures(_apps_root()), run_baseline_test(), run_vsix_test(), run_docs_test(),
+               run_rule_filter_test()]
+    sys.exit(1 if any(results) else 0)
 
 
 @click.command("lint-lsp")

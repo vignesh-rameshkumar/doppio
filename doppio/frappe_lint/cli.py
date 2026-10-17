@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 import sys
+from difflib import get_close_matches
 
 from doppio.frappe_lint.baseline import load_baseline, save_baseline, split_baselined
 from doppio.frappe_lint.config import LintConfig
@@ -182,11 +184,94 @@ def print_report(diags: list[Diagnostic], new: list, baselined: list,
           f"  |  {len(baselined)} baselined  |  {len(diags)} total")
 
 
+# --- --rule: show only some rules -------------------------------------------
+#
+# A selector is a CATEGORY (`PERF` -- every PERF rule) or a RULE (`PERF04`,
+# or the full `FRP-PERF04`). Several can be given, separated by comma or
+# slash (`--rule PERF/SEC001`) or by repeating the flag. Case doesn't matter.
+#
+# Numbers are compared as numbers, not text, because the real IDs don't all
+# use the same width (PERF04 but SEC001 and HYG002): someone typing PERF004
+# means PERF04, and comparing strings would silently match nothing and print
+# an empty, apparently-clean report. An unknown selector is an error, never
+# an empty result for the same reason.
+
+_SELECTOR = re.compile(r"^(?:FRP-)?([A-Za-z]+?)([0-9]+)?$", re.IGNORECASE)
+_ENGINE_RULE_IDS = ("FRP-META001",)   # raised by the engine, not registered rules
+
+
+class RuleSelectorError(ValueError):
+    pass
+
+
+def _split_rule_id(rule_id: str) -> tuple[str, int | None]:
+    m = _SELECTOR.match(rule_id)
+    return (m.group(1).upper(), int(m.group(2)) if m.group(2) else None) if m else (rule_id.upper(), None)
+
+
+def all_rule_ids(rules_dir: str) -> list[str]:
+    ids = [c.rule_id for c in registered_rules()]
+    ids += [r.id for r in load_yaml_rules(rules_dir)]
+    return sorted(set(ids) | set(_ENGINE_RULE_IDS))
+
+
+def parse_rule_selectors(values, rules_dir: str) -> list[tuple[str, int | None]]:
+    """values: the raw --rule arguments. Returns [(CATEGORY, number-or-None)].
+    Raises RuleSelectorError, naming every bad token, if any selector matches
+    no rule."""
+    tokens = [t for v in (values or ()) for t in re.split(r"[,/\s]+", v) if t]
+    ids = all_rule_ids(rules_dir)
+    known = [_split_rule_id(i) for i in ids]
+    categories = sorted({c for c, _ in known})
+    selectors, problems = [], []
+    for token in tokens:
+        m = _SELECTOR.match(token)
+        if not m:
+            problems.append(f"'{token}' isn't a category (PERF) or a rule ID (PERF04, FRP-PERF04)")
+            continue
+        sel = (m.group(1).upper(), int(m.group(2)) if m.group(2) else None)
+        if not any(c == sel[0] and (sel[1] is None or n == sel[1]) for c, n in known):
+            if sel[0] in categories:
+                have = ", ".join(i.replace("FRP-", "") for i in ids if _split_rule_id(i)[0] == sel[0])
+                problems.append(f"no rule '{token}' -- {sel[0]} has: {have}")
+            else:
+                near = get_close_matches(sel[0], categories, n=1)
+                hint = f" -- did you mean {near[0]}?" if near else ""
+                problems.append(f"no category or rule '{token}'{hint}")
+            continue
+        selectors.append(sel)
+    if problems:
+        detail = "; ".join(problems)
+        detail += "" if detail.endswith(("?", ".")) else "."
+        raise RuleSelectorError(
+            f"{detail} Categories: {', '.join(categories)}. See `bench lint-rules` for every rule.")
+    return selectors
+
+
+def matches_selectors(rule_id: str, selectors: list[tuple[str, int | None]]) -> bool:
+    cat, num = _split_rule_id(rule_id)
+    return any(cat == c and (n is None or n == num) for c, n in selectors)
+
+
+def filter_by_rules(diags: list[Diagnostic], selectors: list[tuple[str, int | None]]) -> list[Diagnostic]:
+    if not selectors:
+        return diags
+    return [d for d in diags if matches_selectors(d.rule_id, selectors)]
+
+
 # --- standalone argparse entry point (python3 -m doppio.frappe_lint.cli ...) ---
 
 def cmd_check(args):
+    try:
+        selectors = parse_rule_selectors(args.rule, args.rules_dir)   # before the slow part
+    except RuleSelectorError as exc:
+        print(f"--rule: {exc}", file=sys.stderr)
+        return 2
     config = LintConfig.load(args.config)
-    diags = run_check(args.paths, args.apps_root, config, args.rules_dir, args.schema_cache)
+    all_diags = run_check(args.paths, args.apps_root, config, args.rules_dir, args.schema_cache)
+    diags = filter_by_rules(all_diags, selectors)
+    if selectors:
+        print(f"(--rule: showing {len(diags)} of {len(all_diags)} findings)", file=sys.stderr)
     baseline_path = args.baseline or config.baseline_file
     baseline_keys = load_baseline(baseline_path) if not args.no_baseline else set()
     new, baselined = split_baselined(diags, baseline_keys, baseline_path)
@@ -251,6 +336,10 @@ def main():
     common.add_argument("--schema-cache", default=None)
 
     check_p = sub.add_parser("check", parents=[common])
+    check_p.add_argument("--rule", action="append", metavar="CATEGORY_OR_ID",
+                         help="Show only these rules: a category (PERF) or an ID (PERF04, FRP-PERF04); "
+                              "comma/slash-separate several, or repeat the flag. The exit code reflects "
+                              "only the rules shown.")
     check_p.add_argument("--no-baseline", action="store_true")
     check_p.add_argument("--show-baselined", action="store_true")
     check_p.add_argument("--fail-on", choices=["new_only", "all"], default="new_only")

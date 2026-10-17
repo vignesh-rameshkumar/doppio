@@ -21,7 +21,7 @@ _LIMIT_KWARGS = {"limit_page_length", "limit", "page_length"}
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 
 
-@rule(id="FRP-PERF01", severity="warn")
+@rule(id="FRP-PERF01", severity="error")
 class DbCallInsideLoop(FrappeRule):
     """A DB read/write call written directly in a for/while loop body --
     runs once per iteration (N+1) instead of once, bulk-fetched before the
@@ -50,16 +50,22 @@ class DbCallInsideLoop(FrappeRule):
         return self.findings
 
 
-@rule(id="FRP-PERF04", severity="info", needs=["project"])
+@rule(id="FRP-PERF04", severity="error", needs=["project"])
 class LoopCallsQueryingHelper(FrappeRule):
     """A loop that calls a project function which itself runs a DB query
     (directly, or through other project functions) -- the same N+1 as
     FRP-PERF01, one call removed, so PERF01's "is there a query in the
     loop body" check can't see it.
 
-    "May query", not "always queries": a helper with an early return is
-    flagged on its worst path. That, and a loop that's genuinely tiny, is
-    why this is info -- it points at a call worth a look, not a bug.
+    Severity is error, like PERF01: an N+1 is an N+1 whether the query is
+    in the loop body or one call down. The cost of that policy is that this
+    rule says "may query", not "always queries" -- a helper with an early
+    return is flagged on its worst path, and a loop over a handful of items
+    is flagged like a loop over thousands. When that's a false alarm for a
+    specific call, suppress it with a reason
+    (`# frappe-lint: ignore[FRP-PERF04] <why this loop is small/bounded>`);
+    if it's noisy for a whole app, downgrade it in frappe_lint.toml. Both
+    leave a visible trace; silently ignoring an error does not.
 
     Known limits, all in the direction of missing a finding rather than
     accusing a call that isn't ours:
@@ -116,5 +122,6 @@ class UnboundedGetAll(FrappeRule):
         if kwargs & _LIMIT_KWARGS:
             return None
         msg = (f"'{fn_name}(...)' has no limit -- an unbounded result set can load the "
-               f"entire table into memory as the underlying data grows")
+               f"entire table into memory as the underlying data grows; add "
+               f"limit_page_length=<n> (or paginate)")
         return ctx.diag(node, msg, self.rule_id, self.default_severity)

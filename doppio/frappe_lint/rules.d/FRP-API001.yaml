@@ -1,5 +1,5 @@
 id: FRP-API001
-message: "@frappe.whitelist() with no methods=[...] -- accepts GET and POST alike"
+message: "@frappe.whitelist() with no methods=[...] -- accepts GET and POST alike; add methods=[\"GET\"] or methods=[\"POST\"]"
 severity: warn
 node_kind: call
 call: frappe.whitelist

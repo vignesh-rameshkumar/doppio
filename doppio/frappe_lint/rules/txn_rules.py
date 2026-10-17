@@ -43,7 +43,8 @@ class ManualCommitInRequestScope(FrappeRule):
                     msg = ("explicit frappe.db.commit() inside a whitelisted (request-scoped) "
                            "function -- Frappe already commits at the end of a successful "
                            "request, so this is redundant, and risks leaving a partial "
-                           "transaction committed if a later statement ever gets added after it")
+                           "transaction committed if a later statement ever gets added after "
+                           "it -- remove it")
                     self.findings.append(self.ctx.diag(node, msg, self.rule_id, self.default_severity))
         return self.findings
 

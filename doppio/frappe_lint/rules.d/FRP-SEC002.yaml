@@ -1,5 +1,5 @@
 id: FRP-SEC002
-message: "@frappe.whitelist(allow_guest=True) exposes this endpoint with no auth"
+message: "@frappe.whitelist(allow_guest=True) exposes this endpoint with no auth -- remove allow_guest unless it must be public (then suppress with a reason)"
 severity: error
 node_kind: call
 call: frappe.whitelist

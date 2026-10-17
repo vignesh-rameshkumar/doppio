@@ -1,0 +1,312 @@
+# frappe-lint: Developer Guide
+
+frappe-lint reads your app's Python (it never runs it, and never touches a
+site's database) and reports problems that only otherwise show up at runtime:
+a DocType name with a typo, an N+1 query, SQL built from user input, an
+endpoint open to guests. It checks names against every installed app's
+DocType definitions, which is what a generic linter like Ruff can't do.
+
+It ships inside `doppio`, runs as `bench lint*` commands, and shows
+squiggles live in VS Code.
+
+> Maintainer notes (design decisions, performance numbers, CI internals) are
+> in [README.md](README.md). This page is for people writing app code.
+
+---
+
+## 1. Setup
+
+**Once per bench**
+
+```bash
+bench get-app <doppio-repo-url>
+bench install-app doppio --site <site>
+bench lint-rules          # sanity check: lists every active rule
+```
+
+`install-app` also installs the VS Code extension automatically if `code` is
+on your PATH. If VS Code wasn't installed yet, or the step was skipped, run
+`bench lint-vscode-install` later. Then reload VS Code
+(*Command Palette → Developer: Reload Window*). There is nothing to
+configure: the extension finds your bench by looking for `sites/apps.txt`.
+
+**Once per app** (the person adopting it for that app)
+
+```bash
+bench lint <app>             # see what it finds today
+bench lint-baseline <app>    # freeze today's findings as accepted existing debt
+git -C apps/<app> add .frappe_lint_baseline.json   # and frappe_lint.toml, if you created one
+```
+
+After that, `bench lint <app>` only fails on **new** errors. The baseline
+isn't a place to hide things: see section 5.
+
+**Optional, for CI only:** `bench lint-schema <app>` writes
+`.frappe_lint_schema_cache.json`, a snapshot of every DocType in the bench.
+CI usually checks out one app, not the whole bench, so it needs this to know
+which DocTypes exist. Locally the tool scans the live bench and ignores the
+cache. Regenerate it whenever any DocType changes anywhere in the bench.
+Ready-made CI and pre-commit templates are in `ci_templates/`.
+
+## 2. Daily use
+
+| Command | What it does |
+|---|---|
+| `bench lint <app>` | Lint the whole app. Exit code 1 if there is a **new** error. |
+| `bench lint <app> --path core/api` | Only that subpath. |
+| `bench lint <app> --show-baselined` | Also print findings already in the baseline. |
+| `bench lint <app> --no-baseline` | Treat every finding as new. |
+| `bench lint <app> --fail-on all` | Fail on every error, including baselined ones. |
+| `bench lint <app> --format json` | Machine-readable output. |
+| `bench lint <app> --rule PERF` | Show only some rules: a category (`PERF`), a rule (`PERF04`), or several (`PERF/SEC001`). See below. |
+| `bench lint-baseline <app>` | Re-freeze the baseline (see the warning in section 5). |
+| `bench lint-schema <app>` | Write the CI schema snapshot. |
+| `bench lint-rules [PERF or PERF04]` | What each rule flags and how to fix it. Give a category or a rule ID (same selectors as `--rule`) to see only those. |
+| `bench lint-selftest` | Run the linter's own tests (rule fixtures + the checks below). |
+| `bench lint-vscode-install` | (Re)install the VS Code extension. |
+| `bench lint-lsp` | Start the language server on stdio, for other editors. |
+| `bench lint-lsp-watch <file>` | Print live diagnostics for one file as you edit it elsewhere. |
+
+A finding looks like this:
+
+```
+ERROR apps/core/core/api/projects.py:88  FRP-SCH001  'AGK_Projcts' does not match any installed DocType (did you mean 'AGK_Projects'?)
+      ^severity  ^file:line                ^rule ID    ^what is wrong, and a suggested fix when there is one
+```
+
+In VS Code, hover the squiggle to see the same message; the rule ID is the
+`frappe-lint(FRP-…)` tag. Findings already in the baseline are hidden in the
+editor so you only see what's new. Cross-file rules (cache invalidation,
+N+1 through a helper) read the last *saved* state of other files, so they
+refresh when you save.
+
+### Showing only some rules
+
+```bash
+bench lint core --rule PERF                  # every performance rule
+bench lint core --rule PERF04                # exactly one rule (FRP-PERF04 works too)
+bench lint core --rule PERF/SEC001           # several: separate with / or , (or repeat --rule)
+bench lint core --rule sec --format json     # case doesn't matter; combines with other flags
+```
+
+A selector is a **category** (the letters of an ID: `SEC`, `SCH`, `CFG`, `PERF`,
+`TXN`, `CACHE`, `ERR`, `API`, `OBS`, `HYG`, `META`) or one **rule**. Numbers are
+compared as numbers, so `PERF004`, `PERF04` and `perf4` are the same rule. A
+selector that matches nothing is an **error** (with a "did you mean"), not an
+empty report, so a typo can't look like a clean run.
+
+Two things to remember: the exit code reflects **only the rules you selected**
+(`--rule SEC` can pass while other errors exist), and the baseline still
+applies. The summary line counts only the selected rules; a note on stderr
+("showing N of M findings") tells you others exist. It combines with `--path`.
+
+## 3. What the severities mean
+
+| Severity | Meaning | Fails CI? | In the editor |
+|---|---|---|---|
+| **error** | A bug, a security hole, or something that will fail at runtime. Fix before merging. | **Yes**, if it's new (not in the baseline) | Red |
+| **warn** | Probably wrong, or risky enough that you should fix it or consciously accept it. | No | Yellow |
+| **info** | A smell or a hint. Worth a look; often fine. | No | Blue |
+
+**N+1 queries are errors**, whether the query sits in the loop
+(`FRP-PERF01`) or one function call away (`FRP-PERF04`). A loop that issues
+one query per item turns a 100-row page into 100 round trips, and the cost
+grows with your data. The second rule reports "may query" (a helper with an
+early return is flagged on its worst path), so a loop you *know* is tiny can
+be suppressed with a reason; see section 5.
+
+## 4. Do and don't
+
+**Do**
+
+- Run `bench lint <app>` before opening a PR. Fix errors; read warnings.
+- Fetch in bulk, then look up in a dict:
+  ```python
+  # N+1: one query per name
+  for name in names:
+      status = frappe.db.get_value("AGK_Projects", name, "status")
+
+  # one query
+  rows = frappe.get_all("AGK_Projects", filters={"name": ["in", names]},
+                        fields=["name", "status"], limit_page_length=0)
+  status_by_name = {r.name: r.status for r in rows}
+  ```
+- Annotate the parameters of whitelisted functions (`FRP-API002`): they are the endpoint's public contract.
+- Bind SQL values, never interpolate them:
+  ```python
+  frappe.db.sql("SELECT * FROM tabUser WHERE name = %(name)s", {"name": name})
+  ```
+  (Binding doesn't help for a table or column name. Don't take those from
+  request input at all.)
+- When you suppress something, write *why*: `# frappe-lint: ignore[FRP-SEC002] public health probe`.
+- When a finding looks wrong to you, say so. Either it's a bug in a rule
+  (tell a maintainer), or a case the rule can't know about (suppress it).
+- Commit `.frappe_lint_baseline.json` and `frappe_lint.toml` with the app.
+
+**Don't**
+
+- Don't re-run `bench lint-baseline` to make a red build green. That
+  accepts the *new* problem along with the old ones. Fix it or suppress that
+  one line.
+- Don't turn a rule `"off"` for a whole app because a few lines are noisy;
+  use an inline ignore, or downgrade it.
+- Don't build SQL with f-strings, `.format()` or `%` from anything a request
+  can influence (`FRP-SEC001`).
+- Don't edit `.frappe_lint_schema_cache.json` by hand. Regenerate it.
+- Don't add `allow_guest=True` to reach for a quick demo; it's an error for a
+  reason.
+- Don't commit `*.vsix` or `node_modules`.
+
+## 5. Silencing a finding, in order of preference
+
+1. **Fix it.**
+2. **One line is a justified exception** → inline ignore, on the *same line
+   the finding is reported on*:
+   ```python
+   @frappe.whitelist(allow_guest=True)  # frappe-lint: ignore[FRP-SEC002] public health probe
+   ```
+   Three things to know: the comment on the line *above* does nothing; for a
+   multi-line call it goes on the line where the call *starts*; and it
+   silences only the rule ID you name (other rules on that line still report).
+   An ignore with no reason still works, but raises `FRP-META001`.
+3. **A rule doesn't suit an app or a folder** → `apps/<app>/frappe_lint.toml`:
+   ```toml
+   [rules]
+   FRP-CACHE006 = "info"            # downgrade; keeps it visible
+   FRP-PERF04 = "warn"              # e.g. an app full of small, bounded loops
+
+   [rules.FRP-OBS001]
+   severity = "off"
+   paths = ["/scripts/", "/commands/"]   # only for files matching these
+   ```
+4. **Existing debt you can't fix today** → the baseline. Baseline entries are
+   `RULE:path-relative-to-the-app:line`, so they match on any machine and in
+   CI. The line number still counts: if you add or remove code *above* a
+   baselined finding, it shifts and reappears as new. Re-run
+   `bench lint-baseline <app>` after big edits, and **review the baseline diff
+   in the PR**. Lines added to it are debt someone accepted.
+
+## 6. Rule catalog
+
+Every rule has a stable ID, `FRP-<CATEGORY><number>`, and **IDs are never
+reused or renumbered**, so a suppression written today still means the same
+thing in two years. *Tier A* rules are a YAML file in `rules.d/`; *Tier B* are
+a Python class in `rules/` (needed for anything that uses the DocType schema,
+other files, or dataflow).
+
+This table is also what `bench lint-rules` prints (all rules, grouped by category);
+`bench lint-rules PERF` or `bench lint-rules api002` shows just those. The same text, in the terminal.
+
+### Security
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-SEC001` | error | B | `frappe.db.sql()` built with an f-string / `.format()` / `%` from a value that traces back to a whitelisted function's parameter or `frappe.form_dict` / `request.args`. | Pass values as bound parameters: `frappe.db.sql("... WHERE name = %(name)s", {"name": name})`. A table or column name can't be bound, so never take one from request input; check it against an allow-list. |
+| `FRP-SEC002` | error | A | `@frappe.whitelist(allow_guest=True)`: the endpoint is reachable without logging in. | Remove `allow_guest=True`. If the endpoint really is public, keep it, add `methods=[...]`, validate every input, and suppress with a reason. |
+
+### Schema (names that must exist)
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-SCH001` | error | B | A DocType name literal passed to `get_all` / `get_list` / `get_doc` / `new_doc` / `db.get_value` / `db.exists` / `db.count` that no installed app defines. | Fix the spelling (the message suggests the closest DocType). If it lives in an app that isn't installed in this bench, install that app, or suppress with a reason. |
+| `FRP-SCH002` | error | B | A field in `fields=[...]` that isn't on that DocType. (`*` and SQL expressions like `count(name) as total` are skipped.) | Use the field's real name (the message suggests the closest). Check the DocType's JSON if unsure. |
+| `FRP-SCH003` | error | B | A field in `filters=` or `order_by=` that isn't on that DocType. | Same as SCH002: correct the field name in the filter or sort. |
+| `FRP-SCH006` | error | B | `hooks.py` points at a `module.function` that doesn't exist (checked when the module is inside the app being linted). | Correct the dotted path in `hooks.py`, or define the missing function. |
+
+### Config registry (POST_CONFIGS / GET_CONFIGS / FIELD_CONFIG style dicts)
+
+A dict literal counts as a config entry when it has both a `"doctype"` and a `"fields"` key.
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-CFG001` | error | B | `"doctype"` names a DocType that isn't installed. | Correct the DocType name, or remove the dead config entry. |
+| `FRP-CFG002` | error | B | A `"fields"` entry that isn't on that DocType. | Use the field's real name, or remove it from the list. |
+| `FRP-CFG003` | error | B | A `filters.static` key or `filters.optional` entry that isn't on that DocType. | Use the field's real name, or remove the filter. |
+| `FRP-CFG004` | error | B | The same string key twice in one dict literal. Python silently keeps the last, so the first is dead. | Delete the dead entry, or rename one of the keys if both were meant to exist. |
+
+### Performance
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-PERF01` | error | B | A DB query written directly in a `for`/`while` body (N+1). A query in the loop's iterable or `else:` runs once and is not flagged; `doc.save()` / `doc.insert()` aren't counted as queries. | Query once before the loop with `filters={"name": ["in", names]}`, build a dict, and look up inside the loop (example in section 4). |
+| `FRP-PERF04` | error | B | A loop that calls a project function which runs a DB query, directly or through other project functions (N+1 one call away). Resolves plain-name calls to functions in the same file or imported from the same app; cached helpers count as not querying. | Bulk-fetch before the loop and pass the data into the helper, or give the helper a version that takes the whole list. If the loop is genuinely tiny or bounded, suppress with a reason saying why. |
+| `FRP-PERF02` | info | B | `get_all` / `get_list` with no `limit_page_length` / `limit`. Fine on a small table today; loads the whole table as it grows. | Add `limit_page_length=<n>`, or paginate. `limit_page_length=0` is fine when your filter already bounds the result. |
+
+### Transactions
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-TXN001` | warn | B | A manual `frappe.db.commit()` inside a `@frappe.whitelist()` function. Frappe commits at the end of a successful request; a mid-handler commit is redundant and can leave a half-done transaction committed. | Delete the `frappe.db.commit()`; Frappe commits when the request succeeds. |
+| `FRP-TXN002` | info | B | `frappe.db.commit()` inside a loop. Sometimes a deliberate checkpoint in a long batch job, sometimes a mistake; the linter can't tell, so it only asks. | Move the commit after the loop. If it's a deliberate checkpoint (so a crash keeps earlier work), keep it and suppress with a reason. |
+
+### Cache
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-CACHE001` | warn | B | A cache write with no TTL **and** no `delete_value` / `.delete()` anywhere in the app that clears the same key. A missing TTL alone isn't flagged; event-invalidated caches are fine. | Add `expires_in_sec=...` to the write, or delete the key where the underlying data changes (for example a doc event in `hooks.py`). |
+| `FRP-CACHE006` | info | B | Four or more cache keys with the same dynamic prefix written in one function. | Store the related values in one hash (or one dict) under a single key with a single TTL, so eviction can't drop half of them. |
+
+### Error handling
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-ERR001` | error | A | A bare `except:`; it also catches `SystemExit` and `KeyboardInterrupt`. | Catch the specific exception you expect, or at least `except Exception:`. |
+| `FRP-ERR003` | error | A | `except SomeError: pass`; the error vanishes silently. | Log it (`frappe.log_error(...)`), or handle it. If ignoring it is truly correct, suppress with a reason. |
+
+### API
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-API001` | warn | A | `@frappe.whitelist()` with no `methods=[...]`, so it accepts GET and POST alike. | Add `methods=["GET"]` for reads or `methods=["POST"]` for anything that changes data. |
+| `FRP-API002` | info | B | A `@frappe.whitelist()` function with parameters that have no type annotation (positional, keyword-or-positional and keyword-only, with or without a default; a leading `self`/`cls` is skipped). One finding per function, naming every unannotated parameter. `*args` / `**kwargs` aren't counted, and a function with no parameters isn't flagged. | Annotate each parameter, e.g. `def get_projects(status: str, limit: int = 20)`. `Any` satisfies the rule if you really can't be more specific. |
+
+### Hygiene and readability
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-OBS001` | warn | A | `print()` in application code. Allowed under `/commands/` and in `test_*` files. | Use `frappe.logger().info(...)` so it reaches the log files instead of stdout. |
+| `FRP-HYG002` | info | B | A function whose `if` blocks nest 4 or more levels deep. `elif` / `else` chains don't count; only an `if` inside another `if`'s true branch does. | Use early returns / guard clauses, a lookup table, or pull the inner block into its own function. |
+
+### Meta (raised by the engine itself)
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-META001` | warn | engine | An inline `ignore[...]` with no reason after it. | Add the reason: `# frappe-lint: ignore[FRP-XXX000] <why this is fine>`. |
+
+### Reserved IDs (designed but not built, or deliberately dropped; do not reuse)
+
+- Planned: `FRP-SCH004` (attribute access on a `get_doc()` result checked against its DocType), `FRP-SCH005` (a Link field's value checked against its target DocType), `FRP-SEC003` (whitelisted function with no permission check), `FRP-SEC005` (`get_all` where `get_list` would respect permissions), `FRP-CACHE002` (very long TTL with no invalidation), `FRP-CACHE003` (cache key with no namespace prefix).
+- Skipped on purpose: `FRP-PERF03` (`get_doc` where `db.get_value` would do: too heuristic), `FRP-ERR002` (`except Exception:` with no logging: far too noisy), `FRP-CFG005` (checks one app's own config validator: doesn't generalize).
+- Not possible here: `FRP-CFG006` (a `roles` entry naming a Role that doesn't exist: Roles are database rows, and this tool never touches a database).
+
+## 7. What it can't see
+
+- Only string **literals**. `frappe.get_all(doctype_var)` and a DocType name
+  built at runtime are skipped, not guessed.
+- Fields added by **Custom Field** fixtures or Property Setters aren't in the
+  schema (it reads each DocType's own JSON). If a field you know exists is
+  reported as unknown for that reason, suppress it with a reason.
+- N+1 through `self.method()`, `obj.method()`, or inside a list/generator
+  comprehension is not detected. Only plain-name function calls resolve.
+- Data-flow rules (`FRP-SEC001`) follow a value within one function. They
+  won't connect a parameter passed into a helper that interpolates it.
+- It reads files from disk. In the editor, other files count as of their
+  last save.
+
+## 8. Adding a rule
+
+1. Pick a category and the next unused number. Check the reserved list above;
+   never reuse an ID.
+2. Write it: a YAML file in `rules.d/` for a simple call-shape check, or a
+   class decorated `@rule(id=..., severity=...)` in `rules/` (import the
+   module in `rules/__init__.py`).
+3. Add `fixtures/<ID>/bad.py` and `good.py` (or `bad/` and `good/` folders for
+   multi-file cases). **`good` must contain the lookalike that must *not*
+   fire.** That file is what keeps a rule's false-alarm rate honest.
+4. Run it on a real app and read the hits. Several rules here were
+   downgraded or fixed after exactly this step.
+5. Start at `info`. Promote once the real hits have been reviewed.
+6. Add its row to the catalog in section 6, under its category, **including a
+   suggested fix**. `bench lint-selftest` fails if the catalog and the registry
+   disagree on a rule's ID, severity or tier, or if a row has no fix, so a rule
+   can't ship undocumented. `bench lint-rules` will then print it automatically.
