@@ -89,6 +89,99 @@ function startClient(resolved) {
   return client.start();
 }
 
+// ---- config authoring: multi-select field picker, "why no suggestions?", typing trigger ----
+//
+// The heavy lifting (which fields, what edit) lives in the language server and is tested over the
+// real protocol (lsp/smoke_test.py); this is only the UI: a QuickPick with tick boxes, an output
+// channel, and one document listener.
+
+async function pickFields(uri, line, character, label) {
+  if (!client) return;
+  const editor = vscode.window.activeTextEditor;
+  if (uri === undefined) {                       // run from the command palette: use the cursor
+    if (!editor) return;
+    uri = editor.document.uri.toString();
+    line = editor.selection.active.line;
+    character = editor.selection.active.character;
+    label = "the list at the cursor";
+  }
+  let candidates;
+  try {
+    candidates = await vscode.commands.executeCommand("frappe-lint.fieldCandidates", uri, line, character);
+  } catch (e) {
+    vscode.window.showErrorMessage("frappe-lint: couldn't list fields (is the language server running?): " + e);
+    return;
+  }
+  if (!candidates || candidates.length === 0) {
+    vscode.window.showInformationMessage(
+      "frappe-lint: nothing to add here -- either every field is already listed, or the cursor isn't in a " +
+      "field list (run 'frappe-lint: Why no suggestions here?' to see why).");
+    return;
+  }
+  const picks = await vscode.window.showQuickPick(
+    candidates.map((c) => ({ label: c.label, description: c.detail, detail: c.documentation || undefined })),
+    {
+      canPickMany: true, matchOnDescription: true,
+      title: "frappe-lint: add fields to " + label,
+      placeHolder: "Type to filter, Space ticks a field, Enter adds every ticked field",
+    });
+  if (!picks || picks.length === 0) return;
+  const edit = await vscode.commands.executeCommand(
+    "frappe-lint.fieldEdit", uri, line, character, picks.map((p) => p.label));
+  if (!edit) {
+    vscode.window.showWarningMessage("frappe-lint: couldn't build the edit (does the file have a syntax error?).");
+    return;
+  }
+  const we = new vscode.WorkspaceEdit();
+  we.insert(vscode.Uri.parse(uri), new vscode.Position(edit.start[0], edit.start[1]), edit.new_text);
+  await vscode.workspace.applyEdit(we);
+  vscode.window.setStatusBarMessage("frappe-lint: added " + picks.length + " field(s)", 3000);
+}
+
+let explainChannel;
+async function explainHere() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !client) return;
+  const pos = editor.selection.active;
+  let lines;
+  try {
+    lines = await vscode.commands.executeCommand("frappe-lint.explain", editor.document.uri.toString(), pos.line, pos.character);
+  } catch (e) {
+    vscode.window.showErrorMessage("frappe-lint: the language server isn't answering: " + e);
+    return;
+  }
+  explainChannel = explainChannel || vscode.window.createOutputChannel("frappe-lint: suggestions");
+  explainChannel.clear();
+  explainChannel.appendLine("frappe-lint -- why suggestions do or don't appear at " +
+    editor.document.fileName.split("/").pop() + ":" + (pos.line + 1) + ":" + (pos.character + 1));
+  for (const l of lines || []) explainChannel.appendLine("  " + l);
+  explainChannel.show(true);
+}
+
+// VS Code switches quick suggestions OFF inside Python strings, and trigger characters only fire on
+// ' " , [ ... -- so typing `emp` inside an existing "..." never opened the list. Open it on the FIRST
+// letter of a word typed inside a string, in files that contain a config (the server answers instantly,
+// and answers nothing outside a config). Later letters just filter the open list.
+function registerTypingTrigger(context) {
+  let timer;
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((e) => {
+    const doc = e.document;
+    if (doc.languageId !== "python" || e.contentChanges.length !== 1) return;
+    const ch = e.contentChanges[0];
+    if (ch.rangeLength !== 0 || ch.text.length !== 1 || !/[A-Za-z_]/.test(ch.text)) return;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document !== doc || doc.lineCount > 6000) return;
+    const text = doc.lineAt(ch.range.start.line).text;
+    const col = ch.range.start.character;
+    if (col > 0 && /[A-Za-z0-9_]/.test(text[col - 1])) return;           // not the first letter of a word
+    const quotes = (text.slice(0, col).match(/["']/g) || []).length;
+    if (quotes % 2 === 0) return;                                          // not inside a string on this line
+    if (!/(GET|POST)_CONFIGS/.test(doc.getText())) return;                 // not a config file
+    clearTimeout(timer);
+    timer = setTimeout(() => vscode.commands.executeCommand("editor.action.triggerSuggest"), 60);
+  }));
+}
+
 function activate(context) {
   const resolved = resolveConfig();
   if (!resolved) {
@@ -99,6 +192,9 @@ function activate(context) {
     return;
   }
   context.subscriptions.push(startClient(resolved));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.pickFields", pickFields));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.explainHere", explainHere));
+  registerTypingTrigger(context);
 }
 
 function deactivate() {

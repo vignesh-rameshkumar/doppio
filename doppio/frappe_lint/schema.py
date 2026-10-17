@@ -18,6 +18,35 @@ IMPLICIT_FIELDS = {
 }
 
 
+# Field types that exist only in the form layout (no value, no DB column), and
+# Table types (their rows live in another table). A GET config's `fields` list
+# becomes a SELECT column list, so neither can ever be selected.
+LAYOUT_FIELDTYPES = {"Section Break", "Column Break", "Tab Break", "HTML", "Button", "Heading", "Fold"}
+TABLE_FIELDTYPES = {"Table", "Table MultiSelect"}
+NO_COLUMN_FIELDTYPES = LAYOUT_FIELDTYPES | TABLE_FIELDTYPES
+
+# Implicit fields: (fieldtype, label) so completion can describe them.
+_IMPLICIT_META = {
+    "name": ("Data", "ID"), "owner": ("Link", "Created By"), "creation": ("Datetime", "Created On"),
+    "modified": ("Datetime", "Last Modified"), "modified_by": ("Link", "Last Modified By"),
+    "docstatus": ("Int", "Document Status"), "idx": ("Int", "Index"), "parent": ("Data", "Parent"),
+    "parenttype": ("Data", "Parent Type"), "parentfield": ("Data", "Parent Field"),
+}
+
+
+@dataclass
+class FieldMeta:
+    fieldname: str
+    fieldtype: str = "Data"
+    options: str = ""        # Link target / Table child doctype / Select choices (newline separated)
+    reqd: bool = False
+    label: str = ""
+
+    @property
+    def has_column(self) -> bool:
+        return self.fieldtype not in NO_COLUMN_FIELDTYPES
+
+
 @dataclass
 class DocTypeInfo:
     name: str
@@ -25,6 +54,9 @@ class DocTypeInfo:
     app: str = ""
     json_path: str = ""
     is_child_table: bool = False
+    # fieldname -> FieldMeta. Empty for a schema cache written before this
+    # existed; every consumer must cope with a missing entry (see field_meta()).
+    meta: dict = field(default_factory=dict)
 
 
 class SchemaIndex:
@@ -54,12 +86,53 @@ class SchemaIndex:
             return True
         return base in info.fields or base in IMPLICIT_FIELDS
 
+    # --- richer lookups (completion, config rules) --------------------
+    def field_meta(self, doctype: str, fieldname: str) -> FieldMeta | None:
+        info = self.doctypes.get(doctype)
+        if info is None:
+            return None
+        meta = info.meta.get(fieldname)
+        if meta is not None:
+            return meta
+        if fieldname in _IMPLICIT_META:
+            ft, label = _IMPLICIT_META[fieldname]
+            return FieldMeta(fieldname, ft, "User" if ft == "Link" else "", False, label)
+        return None   # declared (older cache) or implicit-but-undescribed: type unknown
+
+    def link_target(self, doctype: str, fieldname: str) -> str | None:
+        m = self.field_meta(doctype, fieldname)
+        return m.options if m and m.fieldtype == "Link" and m.options else None
+
+    def table_fields(self, doctype: str) -> list[FieldMeta]:
+        info = self.doctypes.get(doctype)
+        if info is None:
+            return []
+        return sorted((m for m in info.meta.values() if m.fieldtype in TABLE_FIELDTYPES),
+                      key=lambda m: m.fieldname)
+
+    def column_names(self, doctype: str) -> set:
+        """Fieldnames of `doctype` that are real columns: declared non-layout,
+        non-Table fields plus the implicit ones. A declared field with no
+        metadata (older cache) is assumed to be a column -- never flag on a guess."""
+        info = self.doctypes.get(doctype)
+        if info is None:
+            return set()
+        out = set(IMPLICIT_FIELDS)
+        for name in info.fields:
+            m = info.meta.get(name)
+            if m is None or m.has_column:
+                out.add(name)
+        return out
+
     def to_json(self, path: str) -> None:
         """Serialize the index so it can be committed and reused where the
         full bench isn't checked out -- e.g. a CI runner that only clones
         one app's repo and has no sibling apps to walk."""
         data = {
-            name: {"fields": sorted(info.fields), "app": info.app, "is_child_table": info.is_child_table}
+            name: {
+                "fields": sorted(info.fields), "app": info.app, "is_child_table": info.is_child_table,
+                "meta": {fn: [m.fieldtype, m.options, m.reqd, m.label] for fn, m in sorted(info.meta.items())},
+            }
             for name, info in self.doctypes.items()
         }
         with open(path, "w", encoding="utf-8") as fh:
@@ -72,10 +145,12 @@ class SchemaIndex:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         for name, info in data.items():
+            meta = {fn: FieldMeta(fn, v[0] or "Data", v[1] or "", bool(v[2]), v[3] or "")
+                    for fn, v in (info.get("meta") or {}).items() if len(v) >= 4}
             idx.doctypes[name] = DocTypeInfo(
                 name=name, fields=set(info.get("fields", [])),
                 app=info.get("app", ""), json_path="<cache>",
-                is_child_table=bool(info.get("is_child_table")),
+                is_child_table=bool(info.get("is_child_table")), meta=meta,
             )
         return idx
 
@@ -94,11 +169,14 @@ class SchemaIndex:
             name = data.get("name")
             if not name:
                 continue
-            fieldnames = {
-                f.get("fieldname")
-                for f in data.get("fields", [])
-                if isinstance(f, dict) and f.get("fieldname")
-            }
+            fieldnames = set()
+            meta = {}
+            for f in data.get("fields", []):
+                if isinstance(f, dict) and f.get("fieldname"):
+                    fieldnames.add(f["fieldname"])
+                    meta[f["fieldname"]] = FieldMeta(
+                        f["fieldname"], f.get("fieldtype") or "Data", f.get("options") or "",
+                        bool(f.get("reqd")), f.get("label") or "")
             rel = os.path.relpath(path, apps_root)
             app = rel.split(os.sep)[0]
             idx.doctypes[name] = DocTypeInfo(
@@ -107,5 +185,33 @@ class SchemaIndex:
                 app=app,
                 json_path=path,
                 is_child_table=bool(data.get("istable")),
+                meta=meta,
             )
+        idx._merge_custom_field_fixtures(apps_root)
         return idx
+
+    def _merge_custom_field_fixtures(self, apps_root: str) -> None:
+        """Custom Fields are database rows, but apps usually export them as
+        fixtures/custom_field.json. Reading those closes most of the "field
+        added via Custom Field looks unknown" gap with no database access.
+        (Custom Fields created only on a live site and never exported remain
+        invisible -- same limit as before, now narrower.)"""
+        for path in glob.glob(os.path.join(apps_root, "*", "*", "fixtures", "custom_field.json")):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    rows = json.load(fh)
+            except (json.JSONDecodeError, OSError):
+                continue
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                info = self.doctypes.get(row.get("dt"))
+                fieldname = row.get("fieldname")
+                if info is None or not fieldname:
+                    continue
+                info.fields.add(fieldname)
+                info.meta.setdefault(fieldname, FieldMeta(
+                    fieldname, row.get("fieldtype") or "Data", row.get("options") or "",
+                    bool(row.get("reqd")), row.get("label") or ""))

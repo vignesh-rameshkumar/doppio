@@ -49,6 +49,11 @@ def main() -> int:
         assert "result" in init, f"initialize failed: {init}"
         client.notify("initialized", {})
         print("[ok] initialize handshake")
+        completion_cap = (init["result"].get("capabilities") or {}).get("completionProvider") or {}
+        if '"' in (completion_cap.get("triggerCharacters") or []):
+            print(f"[ok] server advertises completion (trigger characters: {completion_cap['triggerCharacters']})")
+        else:
+            failures.append(f"initialize: completionProvider missing / no quote trigger: {completion_cap}")
 
         # --- 1. a file with a real, known bug: FRP-SCH001 (unknown DocType) ---
         bad_path = os.path.join(tmpdir, "_smoke_bad.py")
@@ -60,7 +65,8 @@ def main() -> int:
         client.notify("textDocument/didOpen", {
             "textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": bad_src},
         })
-        diags = client.wait_for_diagnostics(uri, after=before)
+        # first lint of the session also builds the DocType schema (~1.5s warm, ~11s on a cold disk)
+        diags = client.wait_for_diagnostics(uri, after=before, timeout=30.0)
         sch001 = [d for d in diags if d.get("code") == "FRP-SCH001"]
         if sch001:
             print(f"[ok] didOpen -> FRP-SCH001 diagnostic received: {sch001[0]['message'][:70]}")
@@ -128,6 +134,134 @@ def main() -> int:
             print("[ok] baseline respected -- pre-existing FRP-SCH001 finding suppressed")
         else:
             failures.append(f"baseline: FRP-SCH001 should be suppressed, still shown: {sch001_baselined}")
+
+        # --- 5. completion over the real protocol, inside a half-typed config ---
+        cfg_path = os.path.join(tmpdir, "_smoke_config.py")
+        cfg_src = 'GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["empl"]}}\n'
+        with open(cfg_path, "w") as f:
+            f.write(cfg_src)
+        cfg_uri = _uri(cfg_path)
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": cfg_uri, "languageId": "python", "version": 1, "text": cfg_src},
+        })
+        col = cfg_src.index('"empl"') + len('"empl')          # cursor right after `empl`, inside the quotes
+        resp = client.request("textDocument/completion", {
+            "textDocument": {"uri": cfg_uri}, "position": {"line": 0, "character": col},
+        }, timeout=30.0)
+        result = resp.get("result") or {}
+        items = result.get("items", []) if isinstance(result, dict) else (result or [])
+        by_label = {i["label"]: i for i in items}
+        if "employee_name" in by_label and "logs" not in by_label:
+            edit = by_label["employee_name"]["textEdit"]
+            applied = cfg_src[:edit["range"]["start"]["character"]] + edit["newText"] + cfg_src[edit["range"]["end"]["character"]:]
+            if applied == cfg_src.replace("empl", "employee_name"):
+                print(f"[ok] completion -> {len(items)} field(s) of 'Efforts Log' (Table field excluded); "
+                      f"applying 'employee_name' gives the right text")
+            else:
+                failures.append(f"completion: edit produced {applied!r}")
+        else:
+            failures.append(f"completion: expected employee_name (and no Table field 'logs'), got {sorted(by_label)[:8]}")
+
+        resp = client.request("textDocument/completion", {
+            "textDocument": {"uri": uri}, "position": {"line": 0, "character": 3},
+        }, timeout=10.0)
+        res2 = resp.get("result") or {}
+        n2 = len(res2.get("items", [])) if isinstance(res2, dict) else len(res2 or [])
+        if n2 == 0:
+            print("[ok] completion in an ordinary (non-config) file -> empty list, no noise")
+        else:
+            failures.append(f"completion: expected nothing outside a config, got {n2} items")
+
+        # --- 6. typing-aware diagnostics: completeness findings held back while typing ---
+        part_path = os.path.join(tmpdir, "_smoke_partial.py")
+        part_src = 'POST_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["date"]}}\n'   # no `roles`
+        with open(part_path, "w") as f:
+            f.write(part_src)
+        part_uri = _uri(part_path)
+        before = client.notification_count()
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": part_uri, "languageId": "python", "version": 1, "text": part_src},
+        })
+        on_open = [d.get("code") for d in client.wait_for_diagnostics(part_uri, after=before)]
+        before = client.notification_count()
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": part_uri, "version": 2},
+            "contentChanges": [{"text": part_src + "# still typing\n"}],
+        })
+        while_typing = [d.get("code") for d in client.wait_for_diagnostics(part_uri, after=before)]
+        before = client.notification_count()
+        client.notify("textDocument/didSave", {"textDocument": {"uri": part_uri}})
+        on_save = [d.get("code") for d in client.wait_for_diagnostics(part_uri, after=before)]
+        if "FRP-CFG014" in on_open and "FRP-CFG014" not in while_typing and "FRP-CFG014" in on_save:
+            print("[ok] missing-required-key (FRP-CFG014): shown on open, held back while typing, back on save")
+        else:
+            failures.append(f"typing-aware diagnostics: open={on_open} typing={while_typing} save={on_save}")
+
+        # --- 7. code lens + the multi-select picker's commands + the explainer ---
+        lens_src = ('GET_CONFIGS = {"x": {"doctype": "Efforts Log", "fields": ["name"],\n'
+                    '  "related_parents": [{"doctype": "AGK_Employee", "link_field": "employee_id", '
+                    '"rel_field": "name", "fields": ["full_name"]}]}}\n')
+        lens_path = os.path.join(tmpdir, "_smoke_lens.py")
+        with open(lens_path, "w") as f:
+            f.write(lens_src)
+        lens_uri = _uri(lens_path)
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": lens_uri, "languageId": "python", "version": 1, "text": lens_src}})
+        lenses = (client.request("textDocument/codeLens", {"textDocument": {"uri": lens_uri}}, timeout=30.0)
+                  .get("result") or [])
+        titles = [l["command"]["title"] for l in lenses]
+        if len(lenses) == 2 and all(l["command"]["command"] == "frappeLint.pickFields" for l in lenses) \
+                and any("Efforts Log" in t for t in titles) and any("AGK_Employee" in t for t in titles):
+            print(f"[ok] code lens: {len(lenses)} 'Pick fields' lenses (main + related), titled with their doctype")
+        else:
+            failures.append(f"code lens: expected 2 pickFields lenses (Efforts Log + AGK_Employee), got {titles}")
+
+        def run_cmd(command, *arguments):
+            return client.request("workspace/executeCommand", {"command": command, "arguments": list(arguments)},
+                                  timeout=30.0)
+
+        if lenses:
+            a = lenses[0]["command"]["arguments"]           # [uri, line, character, label] of the main `fields` list
+            cands = (run_cmd("frappe-lint.fieldCandidates", a[0], a[1], a[2]).get("result")) or []
+            labels = [c["label"] for c in cands]
+            if "employee_name" in labels and "name" not in labels and "logs" not in labels:
+                print(f"[ok] picker candidates: {len(labels)} fields not yet in the list (already-listed and Table fields excluded)")
+            else:
+                failures.append(f"picker candidates: got {labels[:8]}")
+            edit = run_cmd("frappe-lint.fieldEdit", a[0], a[1], a[2], ["employee_name", "date"]).get("result")
+            if edit:
+                line_text = lens_src.split("\n")[edit["start"][0]]
+                applied = line_text[:edit["start"][1]] + edit["new_text"] + line_text[edit["end"][1]:]
+                if '"fields": ["name", "employee_name", "date"]' in applied:
+                    print("[ok] picker edit: selecting 2 fields yields one insertion that produces the right list")
+                else:
+                    failures.append(f"picker edit produced {applied!r}")
+            else:
+                failures.append(f"picker edit: no edit returned ({edit})")
+
+        why = run_cmd("frappe-lint.explain", lens_uri, 0, lens_src.index('"name"') + 2).get("result") or []
+        why_not = run_cmd("frappe-lint.explain", uri, 0, 0).get("result") or []
+        if any("suggestion(s) available" in w for w in why) and any("no GET_CONFIGS" in w for w in why_not):
+            print("[ok] explain: says what is available inside a config, and why nothing outside one")
+        else:
+            failures.append(f"explain: inside={why} outside={why_not}")
+
+        # --- 8. a spot where completion cannot help says so, instead of staying silent ---
+        hint_src = 'GET_CONFIGS = {"x": {"fields": [""]}}\n'
+        hint_path = os.path.join(tmpdir, "_smoke_hint.py")
+        with open(hint_path, "w") as f:
+            f.write(hint_src)
+        hint_uri = _uri(hint_path)
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": hint_uri, "languageId": "python", "version": 1, "text": hint_src}})
+        res = client.request("textDocument/completion", {
+            "textDocument": {"uri": hint_uri}, "position": {"line": 0, "character": hint_src.index('""') + 1},
+        }, timeout=10.0).get("result") or {}
+        hint_items = res.get("items", []) if isinstance(res, dict) else res
+        if len(hint_items) == 1 and '"doctype" first' in hint_items[0]["label"]:
+            print("[ok] no doctype yet -> one visible hint explaining why, not silence")
+        else:
+            failures.append(f"hint: expected one 'doctype first' hint, got {[i['label'] for i in hint_items][:3]}")
 
     finally:
         client.shutdown()

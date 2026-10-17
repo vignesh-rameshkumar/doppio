@@ -2,11 +2,17 @@
   "name": "frappe-lint",
   "displayName": "frappe-lint",
   "publisher": "doppio",
-  "description": "Live diagnostics from frappe-lint (bench lint-lsp) for Frappe apps.",
-  "version": "0.1.0",
-  "engines": { "vscode": "^1.75.0" },
-  "categories": ["Linters"],
-  "activationEvents": ["onLanguage:python"],
+  "description": "Live diagnostics and API Engine config authoring (completion, field picker) from frappe-lint (bench lint-lsp) for Frappe apps.",
+  "version": "0.2.0",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:python"
+  ],
   "main": "./extension.js",
   "contributes": {
     "configuration": {
@@ -23,7 +29,17 @@
           "description": "Optional override for <bench>/apps/doppio. Same auto-detection as benchPythonPath applies; only set this if it guesses wrong."
         }
       }
-    }
+    },
+    "commands": [
+      {
+        "command": "frappeLint.pickFields",
+        "title": "frappe-lint: Pick fields for the list at the cursor"
+      },
+      {
+        "command": "frappeLint.explainHere",
+        "title": "frappe-lint: Why no suggestions here?"
+      }
+    ]
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

@@ -1,0 +1,316 @@
+{
+  "contract_version": 1,
+  "engine_version": "2.1.0",
+  "_about": "Declarative contract for API Engine GET_CONFIGS / POST_CONFIGS entries. Read by frappe-lint (doppio) for live validation and completion. Keep in sync with validators.py / the handlers; `bench lint-selftest` checks this file against the engine's own validator on the real bench. A vendored copy lives in doppio/frappe_lint/data/ -- run `bench lint-contract-sync` after editing.",
+
+  "_conditions": {
+    "always": "the key is always required",
+    "doctype_required": "GET: unless the config is computed-only (has `computed` and no `related_parents`). POST: unless the config defines before_save/after_save (hook-only).",
+    "fields_required": "GET: when `doctype` is present. POST: unless the config defines before_save/after_save."
+  },
+  "node_types": "object | list | map | str | bool | int | str_or_list | args | any",
+  "kinds": "doctype | field | link_field | rel_field | table_field | role | dotted_function | operator | enum",
+
+  "root": {
+    "type": "object",
+    "context_doctype": true,
+    "required": [
+      {"key": "roles", "when": "always"},
+      {"key": "doctype", "when": "doctype_required"},
+      {"key": "fields", "when": "fields_required"}
+    ],
+    "keys": {
+      "doctype": {
+        "type": "str", "kind": "doctype", "applies": ["get", "post"],
+        "description": "DocType the endpoint reads (GET) or writes (POST). Omit only for computed-only GET configs and hook-only POST configs.",
+        "doc": "GET_API.md#5-configuration-reference"
+      },
+      "fields": {
+        "type": "list", "item": {"type": "str", "kind": "field", "scope": "self", "column": true}, "applies": ["get", "post"],
+        "description": "GET: columns returned. POST: fields the caller may write. Must exist on the DocType (and, for GET, have a database column).",
+        "doc": "GET_API.md#5-configuration-reference"
+      },
+      "roles": {
+        "type": "list", "item": {"type": "str", "kind": "role"}, "applies": ["get", "post"],
+        "description": "Required, non-empty. The caller passes with ANY of these roles (or via `dept`).",
+        "doc": "GET_API.md#4-authentication-and-permissions"
+      },
+      "dept": {
+        "type": "list", "item": {"type": "str"}, "applies": ["get", "post"],
+        "description": "Department names; a user without a listed role still passes if their Employee.department is listed.",
+        "doc": "GET_API.md#4-authentication-and-permissions"
+      },
+      "filters": {
+        "type": "object", "applies": ["get", "post"],
+        "description": "GET: static / or_static / optional / mandatory. POST: static / optional (used to find an existing document).",
+        "doc": "GET_API.md#7-filters",
+        "variants": {
+          "get": {"keys": {
+            "static": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any"},
+              "description": "Always-applied conditions: {field: value} or {field: {operator: value}} or {field: [field, operator, value]}."},
+            "or_static": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any"},
+              "description": "Alternative static group, OR'd against `static`."},
+            "optional": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self"},
+              "description": "Fields the caller MAY filter on (?field=value or ?field__op=value)."},
+            "mandatory": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self"},
+              "description": "Fields the caller MUST filter on, else 400."}
+          }},
+          "post": {"keys": {
+            "static": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any"},
+              "description": "Lookup conditions ANDed into the existing-document search. NOT written to new documents."},
+            "optional": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self"},
+              "description": "Payload fields that identify an existing document. Default: [\"name\"]."}
+          }}
+        }
+      },
+      "search_fields": {
+        "type": "list", "item": {"type": "str", "kind": "field", "scope": "self", "field_filter": "searchable"}, "applies": ["get"],
+        "description": "Columns searched by ?query= (LIKE, OR'd).",
+        "doc": "GET_API.md#8-search"
+      },
+      "date_field": {
+        "type": "str", "kind": "field", "scope": "self", "field_filter": "date", "applies": ["get"], "default": "creation",
+        "description": "Column used by from_date / to_date.",
+        "doc": "GET_API.md#9-date-range"
+      },
+      "sort_by": {
+        "type": "str_or_list", "item": {"type": "str", "kind": "field", "scope": "self", "field_filter": "sortable"}, "applies": ["get"],
+        "description": "Whitelist of sortable columns; the first is the default sort. Callers' ?sort_by is ignored if this is absent.",
+        "doc": "GET_API.md#10-sorting-and-pagination"
+      },
+      "sort_order": {
+        "type": "str", "kind": "enum", "enum": ["ASC", "DESC"], "case_insensitive": true, "applies": ["get"], "default": "DESC",
+        "description": "Default sort direction.",
+        "doc": "GET_API.md#10-sorting-and-pagination"
+      },
+      "order_by": {
+        "type": "str", "applies": ["get"], "legacy": true,
+        "description": "Legacy form, e.g. \"modified desc\". Still supported; prefer sort_by + sort_order.",
+        "doc": "GET_API.md#10-sorting-and-pagination"
+      },
+      "limit": {
+        "type": "int", "min": 1, "applies": ["get"], "default": 100,
+        "description": "MAXIMUM page size for this config (the default page size is 20).",
+        "doc": "GET_API.md#10-sorting-and-pagination"
+      },
+      "pagination": {
+        "type": "bool", "applies": ["get"], "default": true,
+        "description": "Run the COUNT query and return `pagination`. false skips the count.",
+        "doc": "GET_API.md#10-sorting-and-pagination"
+      },
+      "flat_payload": {
+        "type": "bool", "applies": ["get", "post"], "default": false,
+        "description": "GET: merge related/computed data into each row. POST: accept child-table fields at the payload root.",
+        "doc": "GET_API.md#15-response-format"
+      },
+      "alias": {
+        "type": "map", "key_kind": "field", "scope": "self", "value": {"type": "str"}, "applies": ["get"],
+        "description": "{real_field: alias}. Aliases rename response keys and are accepted in filters / ?fields=.",
+        "doc": "GET_API.md#112-aliases"
+      },
+      "args": {
+        "type": "args", "applies": ["get", "post"],
+        "description": "Extra request values for computed functions (GET) or resolvers/hooks (POST). List form, or {mandatory: [...], optional: [...]}.",
+        "doc": "GET_API.md#14-args"
+      },
+      "related_parents": {
+        "type": "list", "applies": ["get"],
+        "description": "Related-record joins: one batched query per entry.",
+        "doc": "GET_API.md#12-related-parents",
+        "item": {
+          "type": "object", "context_doctype": true,
+          "required": [
+            {"key": "doctype", "when": "always"},
+            {"key": "link_field", "when": "always"},
+            {"key": "rel_field", "when": "always"},
+            {"key": "fields", "when": "always"}
+          ],
+          "keys": {
+            "doctype": {"type": "str", "kind": "doctype", "description": "DocType to fetch related rows from."},
+            "link_field": {"type": "str", "kind": "link_field", "scope": "parent",
+              "description": "Column on the MAIN doctype holding the join value. Must also be listed in the main `fields`."},
+            "rel_field": {"type": "str", "kind": "rel_field", "scope": "self", "default": "name",
+              "description": "Column on the related doctype that equals link_field."},
+            "fields": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self", "column": true},
+              "description": "Columns fetched from the related doctype."},
+            "result_key": {"type": "str", "description": "Key used in nested mode."},
+            "result_field_name": {"type": "str", "legacy": true, "description": "Legacy name for result_key (still supported)."},
+            "filters": {"type": "object", "allow_unknown": true, "keys": {
+              "static": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any"},
+                "description": "Always-applied conditions on the related doctype."}
+            }, "description": "Related-parent filters (static only)."},
+            "limit": {"type": "int", "min": 1, "description": "Maximum related rows per parent record."},
+            "alias": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "str"},
+              "description": "{related_field: alias} for the related records."},
+            "computed": {"type": "map", "key_kind": "any", "value": {"type": "any"},
+              "description": "Computed fields evaluated per related record; they receive the request args."},
+            "search_fields": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self", "field_filter": "searchable"},
+              "description": "Enables searching these related fields from ?query= (two-phase search)."},
+            "counts": {"type": "bool", "description": "Count through this parent in the Counts API."}
+          }
+        }
+      },
+      "computed": {
+        "type": "map", "key_kind": "any", "value": {"type": "any", "kind": "dotted_function"}, "applies": ["get"],
+        "description": "Derived fields: a function path (\"module.func\" or \"module.func(field, arg)\"), a callable, or a constant.",
+        "doc": "GET_API.md#13-computed-fields"
+      },
+      "custom_messages": {
+        "type": "object", "applies": ["get", "post"], "strict_keys": true,
+        "description": "Override response messages.",
+        "doc": "GET_API.md#155-custom-messages",
+        "variants": {
+          "get": {"keys": {
+            "success": {"type": "str", "max_len": 500, "description": "Message for a non-empty result."},
+            "empty": {"type": "str", "max_len": 500, "description": "Message for an empty result."},
+            "error": {"type": "str", "max_len": 500, "description": "Accepted, but engine errors use their own messages."}
+          }},
+          "post": {"keys": {
+            "created": {"type": "str", "max_len": 500, "description": "Message after create. {name} is replaced by the document name."},
+            "updated": {"type": "str", "max_len": 500, "description": "Message after update. {name} is replaced by the document name."},
+            "error": {"type": "str", "max_len": 500, "description": "Accepted, but engine errors use their own messages."}
+          }}
+        }
+      },
+      "etag": {
+        "type": "bool", "applies": ["get"], "default": true,
+        "description": "Engine-level ETag handling. Note: over HTTP the site-wide after_request hook still adds ETag/304.",
+        "doc": "GET_API.md#16-etag-caching"
+      },
+      "counts": {
+        "type": "object", "applies": ["get"],
+        "description": "Counts API settings (group_by is validated; runtime defaults come from counts_defaults).",
+        "keys": {
+          "group_by": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self"}, "description": "Fields to group by."},
+          "count_on": {"type": "str", "kind": "doctype", "description": "Main doctype or a related parent doctype."}
+        }
+      },
+      "counts_defaults": {
+        "type": "object", "applies": ["get"],
+        "description": "Default group_by / breakdown for the Counts API.",
+        "doc": "GET_API.md#176-config-defaults",
+        "keys": {
+          "group_by": {"type": "str_or_list", "item": {"type": "str", "kind": "field", "scope": "self"}, "description": "Default group_by field(s)."},
+          "breakdown": {"type": "str_or_list", "item": {"type": "str", "kind": "field", "scope": "self"}, "description": "Default breakdown field(s)."}
+        }
+      },
+      "_performance_hints": {"type": "any", "applies": ["get", "post"], "internal": true, "description": "Internal; ignored."},
+
+      "child_tables": {
+        "type": "map", "key_kind": "table_field", "applies": ["post"],
+        "description": "Child-table rules keyed by the parent's Table fieldname. Rows are matched, updated or appended; never deleted.",
+        "doc": "POST_API.md#10-child-tables",
+        "value": {
+          "type": "object", "context_doctype": true,
+          "required": [
+            {"key": "doctype", "when": "always"},
+            {"key": "fields", "when": "always"}
+          ],
+          "keys": {
+            "doctype": {"type": "str", "kind": "doctype", "from_table_field": true, "description": "Child DocType (the Table field's options)."},
+            "fields": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self", "column": true},
+              "description": "Child fields the caller may write."},
+            "filters": {"type": "object", "keys": {
+              "static": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any"},
+                "description": "A row must satisfy this to be updated; otherwise a new row is appended. Not written to new rows."},
+              "optional": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "self"},
+                "description": "Fields identifying a row (match key). Default: [\"name\"]."}
+            }, "description": "Row matching rules."},
+            "resolvers": {"type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any", "kind": "dotted_function"},
+              "description": "Server-side values for child rows, called with (row, payload_row, {})."},
+            "auto_idx": {"type": "bool", "default": true, "description": "Renumber idx 1..n after processing."}
+          }
+        }
+      },
+      "resolvers": {
+        "type": "map", "key_kind": "field", "scope": "self", "value": {"type": "any", "kind": "dotted_function"}, "applies": ["post"],
+        "description": "Server-side values applied after the payload; a dotted function path is called with (doc, payload, args). Call syntax like \"fn('x')\" is NOT executed.",
+        "doc": "POST_API.md#9-resolvers-server-side-values"
+      },
+      "before_save": {
+        "type": "str", "kind": "dotted_function", "applies": ["post"], "hook": true,
+        "description": "Function run before save, called with keyword arguments only (declare **kwargs). frappe.throw -> 422.",
+        "doc": "POST_API.md#11-hooks"
+      },
+      "after_save": {
+        "type": "str", "kind": "dotted_function", "applies": ["post"], "hook": true,
+        "description": "Function run after save, called with keyword arguments only. Failures never fail the request.",
+        "doc": "POST_API.md#11-hooks"
+      },
+      "return": {
+        "type": "map", "key_kind": "doctype_in_config", "applies": ["post"],
+        "value": {"type": "list", "item": {"type": "str", "kind": "field", "scope": "key_doctype"}},
+        "description": "{doctype: [fields]} shaping response `data`. Main doctype fields at the top; child doctypes under the table fieldname.",
+        "doc": "POST_API.md#172-return-data"
+      },
+      "allow_create": {"type": "bool", "default": true, "applies": ["post"], "description": "Permit creating documents."},
+      "allow_update": {"type": "bool", "default": true, "applies": ["post"], "description": "Permit updating documents."},
+      "allow_rename": {"type": "bool", "default": false, "applies": ["post"],
+        "description": "Permit renaming via __name. Without it a payload containing __name returns 403.",
+        "doc": "POST_API.md#14-renaming-documents"},
+      "bulk_mode": {"type": "bool", "default": false, "applies": ["post"], "description": "Permit the `records` array.",
+        "doc": "POST_API.md#15-bulk-requests"},
+      "bulk_size": {"type": "int", "min": 1, "default": 50, "applies": ["post"], "description": "Maximum records per bulk request."},
+      "large_payload": {"type": "bool", "default": false, "applies": ["post"], "description": "Process child tables in batches of 100 rows."},
+      "ignore_links": {"type": "bool", "default": false, "applies": ["post"], "description": "Skip link-field validation on save."},
+      "ignore_mandatory": {"type": "bool", "default": false, "applies": ["post"], "description": "Skip mandatory-field validation on save."},
+      "rate_limit": {"type": "int", "min": 0, "default": 60, "applies": ["post"],
+        "description": "Requests per minute for this config, shared by ALL users. 0 disables.",
+        "doc": "POST_API.md#16-rate-limiting-and-duplicate-protection"},
+      "dedupe_window": {"type": "int", "min": 0, "default": 5, "applies": ["post"],
+        "description": "Seconds during which an identical submission by the same user is rejected. 0 disables.",
+        "doc": "POST_API.md#16-rate-limiting-and-duplicate-protection"}
+    }
+  },
+
+  "args_schema": {
+    "dict_keys": ["mandatory", "optional"]
+  },
+
+  "likely_meant": {
+    "key_field": {"use": "result_key", "note": "key_field is not an API Engine key. If you meant the name of the output key for the related rows, it is `result_key`."}
+  },
+
+  "factory_keywords": {
+    "success_message": {
+      "replace_with": {"get": "custom_messages: {\"success\": ...}", "post": "custom_messages: {\"created\": ..., \"updated\": ...}"},
+      "note": "Factory (v1) keyword; the API Engine ignores it."
+    },
+    "error_message": {
+      "replace_with": {"get": "custom_messages: {\"error\": ...}", "post": "custom_messages: {\"error\": ...}"},
+      "note": "Factory (v1) keyword; the API Engine ignores it (engine errors use their own messages)."
+    },
+    "child_table": {
+      "replace_with": {"get": "related_parents (or a separate config on the child doctype with link_field \"parent\")", "post": "child_tables"},
+      "note": "Factory (v1) keyword; the API Engine has no `child_table` key."
+    },
+    "rate_per_minute": {
+      "replace_with": {"get": "rate_limit", "post": "rate_limit"},
+      "note": "Factory (v1) keyword; the API Engine calls it `rate_limit`."
+    },
+    "fast_mode": {
+      "replace_with": {"get": null, "post": null},
+      "note": "Factory (v1) SQL fast mode; the API Engine has no equivalent. Remove it."
+    },
+    "use_parent_field_filter": {
+      "replace_with": {"get": "related_parents[].link_field / rel_field", "post": null},
+      "note": "Factory (v1) child-filter mode; the API Engine joins through related_parents link_field/rel_field."
+    },
+    "parent_field_name": {
+      "replace_with": {"get": "related_parents[].link_field / rel_field", "post": null},
+      "note": "Factory (v1) child-filter mode; the API Engine joins through related_parents link_field/rel_field."
+    },
+    "parent_field": {
+      "replace_with": {"get": null, "post": null},
+      "note": "Factory (v1) child-table keyword. The API Engine takes the Table fieldname from the child_tables key itself, so remove `parent_field`."
+    },
+    "is_single": {
+      "replace_with": {"get": null, "post": null},
+      "note": "Factory (v1) keyword. The API Engine always returns related rows as a list under result_key; use flat_payload to merge the first related record into the row."
+    },
+    "validations": {
+      "replace_with": {"get": null, "post": "before_save (a hook that calls frappe.throw) or the DocType controller's validate()"},
+      "note": "Not read by the API Engine (or by Factory); it has no effect."
+    }
+  }
+}

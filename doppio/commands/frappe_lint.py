@@ -10,6 +10,7 @@ filesystem/AST analysis, it never touches a site's database, so unlike
     bench lint-schema <app>
     bench lint-rules
     bench lint-selftest
+    bench lint-contract-sync
 """
 from __future__ import annotations
 
@@ -177,9 +178,33 @@ def lint_selftest():
     from doppio.frappe_lint.selftest_docs import main as run_docs_test
     from doppio.frappe_lint.selftest_rule_filter import main as run_rule_filter_test
     from doppio.frappe_lint.selftest_vsix import main as run_vsix_test
+    from doppio.frappe_lint.selftest_completion import main as run_completion_test
+    from doppio.frappe_lint.selftest_config_parity import main as run_parity_test
+    from doppio.frappe_lint.selftest_contract import main as run_contract_test
     results = [run_fixtures(_apps_root()), run_baseline_test(), run_vsix_test(), run_docs_test(),
-               run_rule_filter_test()]
+               run_rule_filter_test(), run_contract_test(_apps_root()), run_completion_test(_apps_root()),
+               run_parity_test(_apps_root())]
     sys.exit(1 if any(results) else 0)
+
+
+@click.command("lint-contract-sync")
+def lint_contract_sync():
+    """Copy the API Engine config contract from the `core` app into doppio's
+    vendored snapshot (frappe_lint/data/config_schema.json).
+
+    The contract is what every config check and completion reads. It lives in
+    core (the engine owns it); CI has only the vendored copy, so run this after
+    editing core/api_engine/config_schema.json and commit both."""
+    import shutil
+    from doppio.frappe_lint import contract as C
+    live = C.live_path(_apps_root())
+    if not live:
+        raise SystemExit("core/api_engine/config_schema.json not found in this bench -- nothing to sync from.")
+    if open(live, "rb").read() == open(C.VENDORED_PATH, "rb").read():
+        click.echo("already in sync.")
+        return
+    shutil.copyfile(live, C.VENDORED_PATH)
+    click.echo(f"vendored contract updated from {live}\n-> {C.VENDORED_PATH}\nCommit it with the contract change.")
 
 
 @click.command("lint-lsp")
@@ -227,6 +252,7 @@ commands = [
     lint_schema,
     lint_rules,
     lint_selftest,
+    lint_contract_sync,
     lint_lsp,
     lint_lsp_watch,
     lint_vscode_install,

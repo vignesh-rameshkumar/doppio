@@ -183,6 +183,86 @@ cache is only ever read when there's no reliable bench under the process
 at all -- see `cli.py`'s `_load_schema` and `lsp/server.py`'s
 `_get_schema`, which both implement this same priority.
 
+## Config authoring (live completion + structure checks)
+
+Writing an API Engine config (`GET_CONFIGS` / `POST_CONFIGS` in `<app>/config/*.py`) gets
+two things in the editor, both driven by the same three pieces:
+
+| Piece | File | Job |
+|---|---|---|
+| **Contract** | `core/core/api_engine/config_schema.json` (vendored: `data/config_schema.json`) | The one declarative list of keys, types, enums, defaults, GET/POST applicability and Factory-era keywords. `contract.py` loads it. |
+| **Model + walker** | `config_model.py` | Finds entries by anchor (`GET_CONFIGS = {...}`, `NAME["k"] = {...}`, `NAME.update({...})`) and validates each against the contract and the DocType schema. Rules `FRP-CFG010`-`CFG023` are thin views over it. |
+| **Completion** | `completion.py` + the handler in `lsp/server.py` | A pure `complete(source, line, char, schema, ...)`; the LSP handler only converts to protocol objects. |
+
+**What it does:** suggests config keys (only those valid for GET vs POST, required first, with a
+snippet skeleton), DocType names (current app first), field names *of the doctype already typed in
+that entry* (Table and layout fields excluded; `date_field` only Date/Datetime; `link_field` ranks the
+Link that points at the related doctype first), child-table keys and their child doctype, roles
+(learned from other configs + stock roles), enums, booleans. It validates structure while you type.
+
+**Engine-only.** Only the API Engine exists. A legacy Factory (v1) keyword (`success_message`,
+`child_table`, `parent_field`, `is_single`, `rate_per_minute`, `fast_mode`, ...) is a
+**warning** (`FRP-CFG011`) that names the Engine replacement, never a completion.
+
+**Why not parso / tree-sitter for half-typed code.** The buffer rarely parses mid-edit, so
+`complete()` tries `ast.parse` as-is (VS Code auto-closes quotes and brackets, so this usually works),
+and otherwise *repairs the text left of the cursor* (closes the open string, supplies `None` for a
+missing dict value, closes the brackets). A lone `{"fil"}` parses but as a **set**, so that case is repaired
+too. A `"doctype"` typed *after* the cursor is recovered by scanning the enclosing dict in the full
+text. This needs no new dependency and keeps one `ast` model for rules and completion.
+
+**Typing-aware diagnostics.** On `didChange` the completeness findings (`CFG014` missing key, `CFG016`
+link_field not selected, `CFG020`) are held back; they appear on open and save. Everything else is
+live. VS Code turns string quick-suggestions off for Python, so the server advertises trigger
+characters (`"` `'` `,` `[` `{` `:` space); the handler returns immediately for any file that doesn't
+contain `GET_CONFIGS` / `POST_CONFIGS`.
+
+### Field picker, hints and "why no suggestions?"
+
+- **Multi-select field picker.** A code lens `Pick fields… · <DocType>` sits above every list of field
+  names in a config (`fields`, `search_fields`, `sort_by`, `filters.optional` / `mandatory`, each
+  related-parent's `fields`, each child table's `fields`; the title names the doctype that list draws
+  from). It opens a QuickPick with tick boxes listing only the fields **not yet in the list**; Enter
+  appends every ticked field as one edit that matches how the list is written (single line,
+  one-per-line, trailing comma or not). Also in the palette: `frappe-lint: Pick fields for the list at
+  the cursor`. The server does the work (`textDocument/codeLens`, commands `frappe-lint.fieldCandidates` /
+  `frappe-lint.fieldEdit`); `extension.js` is only the QuickPick and the `WorkspaceEdit`.
+- **A spot completion can't help says why** (a non-inserting `⚠` item): no `"doctype"` typed yet, the
+  doctype isn't a known DocType (with a did-you-mean), or every field is already listed. Silence used to
+  look identical to "broken".
+- **`frappe-lint: Why no suggestions here?`** prints the diagnosis for the cursor position: not a config
+  file / not inside an entry / a syntax error elsewhere in the file / doctype unknown / N suggestions
+  available.
+- **First request is fast.** On `initialized` the server builds the DocType schema and the roles index in a
+  background thread (the schema is ~1.5s on a warm disk and measured ~11s on a cold one; done lazily it
+  made the first completion arrive after VS Code had given up). The roles index is built only when a role
+  list is actually completed.
+- **Typing inside a string.** VS Code switches string quick-suggestions off for Python, and trigger
+  characters only fire on `"` `,` `[`... so typing `emp` inside an existing `"..."` never opened the list.
+  `extension.js` opens it on the first letter of a word typed inside a string in a file that contains a
+  config; later letters just filter. Ctrl+Space always works.
+
+Client changes need the extension reinstalled and the window reloaded: `bench lint-vscode-install`, then
+"Developer: Reload Window". The client glue is covered by `node editors/vscode/test_client.js` (against a
+faked `vscode` API); everything server-side by `lsp/smoke_test.py` over real JSON-RPC.
+
+### Changing the contract
+1. Edit `core/core/api_engine/config_schema.json` (and the engine code it describes).
+2. `bench lint-contract-sync` copies it into doppio's vendored snapshot. Commit both.
+3. `bench lint-selftest` fails if they drift (`selftest_contract`), and fails if a config the engine's
+   own validator rejects is not flagged with an error by the linter (`selftest_config_parity`, runs
+   only where a bench + site exist).
+
+### What it can't see
+- **Roles** are database rows. Suggestions come from roles other configs use plus stock roles; there is
+  no "unknown role" check.
+- **Custom Fields** are read from `fixtures/custom_field.json`. Ones created on a live site and never
+  exported are invisible (same limit the older schema rules had, now narrower).
+- Values that are variables, calls or `**spread` are never judged. A syntax error elsewhere in the
+  file (outside the config) stops completion for that buffer.
+- `ast` columns are UTF-8 bytes; completion converts them, but a diagnostic range on a line with
+  non-ASCII text before the token is only as exact as the existing rules' ranges.
+
 ## Adding a rule tomorrow
 
 Mechanical (forbidden/required call shape)? Drop a YAML file in

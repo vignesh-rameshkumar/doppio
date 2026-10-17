@@ -71,11 +71,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import os
+import threading
 
 from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from pygls.uris import to_fs_path
 
+from doppio.frappe_lint import completion as _completion
 from doppio.frappe_lint.baseline import load_baseline, portable_key
 from doppio.frappe_lint.cli import get_bench_apps_root
 from doppio.frappe_lint.config import LintConfig
@@ -86,6 +88,19 @@ from doppio.frappe_lint.yaml_engine import load_yaml_rules, run_yaml_rules
 import doppio.frappe_lint.rules  # noqa: F401  (import registers all Tier-B rules)
 
 DEBOUNCE_SECONDS = 0.3
+
+# Findings that only mean something once a config is COMPLETE. While the user is
+# still typing (didChange) they are held back -- "missing required key 'fields'"
+# on a config you are halfway through writing is noise that teaches people to
+# ignore the squiggles. They appear on open and on save.
+_HELD_BACK_WHILE_TYPING = frozenset({"FRP-CFG014", "FRP-CFG016", "FRP-CFG020"})
+
+# Characters that open the completion list. VS Code switches string
+# quick-suggestions OFF for Python by default, so without trigger characters
+# nothing would pop up inside `"fields": ["`. A trigger character fires
+# regardless of that setting. Space is there for `"doctype": |`; the handler
+# returns immediately (a substring test) for any file with no config in it.
+COMPLETION_TRIGGERS = ['"', "'", ",", "[", "{", ":", " "]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _RULES_DIR = os.path.join(os.path.dirname(_HERE), "rules.d")
 
@@ -107,6 +122,7 @@ server = LanguageServer("frappe-lint", "0.1.0",
 # app genuinely has its own project state; the bench has one schema).
 _schema_singleton: SchemaIndex | None = None
 _warned_no_schema = False
+_schema_lock = threading.RLock()   # the warm-up thread and a first request must not both build it
 
 # app_root -> cached ProjectIndex (this one IS legitimately per-app).
 _project_by_root: dict[str, ProjectIndex] = {}
@@ -164,6 +180,14 @@ def _get_schema(ls: LanguageServer, fs_path: str) -> SchemaIndex:
     that narrower case there's no apps_root to derive a single bench-wide
     answer from, so the nearest .frappe_lint_schema_cache.json to the
     file actually being linted is used instead."""
+    global _schema_singleton, _warned_no_schema
+    if _schema_singleton is not None:
+        return _schema_singleton
+    with _schema_lock:
+        return _get_schema_locked(ls, fs_path)
+
+
+def _get_schema_locked(ls: LanguageServer, fs_path: str) -> SchemaIndex:
     global _schema_singleton, _warned_no_schema
     if _schema_singleton is not None:
         return _schema_singleton
@@ -261,7 +285,8 @@ def _to_lsp_diagnostics(diags, source: str) -> list[types.Diagnostic]:
     return out
 
 
-def _lint_and_publish(ls: LanguageServer, uri: str, force_project_rebuild: bool = False) -> None:
+def _lint_and_publish(ls: LanguageServer, uri: str, force_project_rebuild: bool = False,
+                      typing: bool = False) -> None:
     doc = ls.workspace.get_text_document(uri)
     source = doc.source
     fs_path = to_fs_path(uri) or uri
@@ -313,6 +338,8 @@ def _lint_and_publish(ls: LanguageServer, uri: str, force_project_rebuild: bool 
         d.severity = sev
         resolved.append(d)
     resolved = apply_suppressions(resolved, {fs_path: source.splitlines()})
+    if typing:
+        resolved = [d for d in resolved if d.rule_id not in _HELD_BACK_WHILE_TYPING]
 
     if app_root:
         baseline_path = os.path.join(app_root, ".frappe_lint_baseline.json")
@@ -329,7 +356,7 @@ async def _debounced_lint(ls: LanguageServer, uri: str) -> None:
     await asyncio.sleep(DEBOUNCE_SECONDS)
     if _generation.get(uri) != gen:
         return  # a newer edit superseded this one while we were sleeping
-    _lint_and_publish(ls, uri)
+    _lint_and_publish(ls, uri, typing=True)
 
 
 @server.feature(types.TEXT_DOCUMENT_DID_OPEN)
@@ -357,15 +384,140 @@ def did_close(ls: LanguageServer, params: types.DidCloseTextDocumentParams) -> N
     ls.text_document_publish_diagnostics(types.PublishDiagnosticsParams(uri=uri, diagnostics=[]))
 
 
+_roles_cache: list | None = None
+
+_ITEM_KIND = {
+    "key": types.CompletionItemKind.Property, "field": types.CompletionItemKind.Field,
+    "doctype": types.CompletionItemKind.Class, "function": types.CompletionItemKind.Function,
+    "enum": types.CompletionItemKind.EnumMember, "role": types.CompletionItemKind.Value,
+    "value": types.CompletionItemKind.Value, "table": types.CompletionItemKind.Struct,
+    "hint": types.CompletionItemKind.Text,
+}
+
+
+def _get_roles() -> list:
+    global _roles_cache
+    if _roles_cache is None:
+        _roles_cache = _completion.build_roles_index(get_bench_apps_root())
+    return _roles_cache
+
+
+@server.feature(types.TEXT_DOCUMENT_COMPLETION,
+                types.CompletionOptions(trigger_characters=COMPLETION_TRIGGERS))
+def completion(ls: LanguageServer, params: types.CompletionParams):
+    """Suggestions inside GET_CONFIGS / POST_CONFIGS entries: config keys, DocTypes,
+    and field names of the doctype already typed in that entry. Anywhere else the
+    list is empty, so it never competes with the Python language server."""
+    uri = params.text_document.uri
+    doc = ls.workspace.get_text_document(uri)
+    fs_path = to_fs_path(uri) or uri
+    try:
+        schema = _get_schema(ls, fs_path)
+        project_root = _find_project_root(fs_path)
+        project = (lambda: _get_project(project_root)) if project_root else None
+        items = _completion.complete(doc.source, params.position.line, params.position.character,
+                                     schema, fs_path, project=project, roles=_get_roles)
+    except Exception as exc:  # completion must never throw into the editor
+        ls.window_log_message(types.LogMessageParams(
+            type=types.MessageType.Error, message=f"frappe-lint: completion failed: {exc!r}"))
+        return None
+    out = []
+    for it in items:
+        out.append(types.CompletionItem(
+            label=it.label,
+            kind=_ITEM_KIND.get(it.kind, types.CompletionItemKind.Text),
+            detail=it.detail or None,
+            documentation=types.MarkupContent(kind=types.MarkupKind.Markdown, value=it.documentation)
+            if it.documentation else None,
+            sort_text=it.sort, filter_text=it.filter_text or it.label,
+            insert_text_format=types.InsertTextFormat.Snippet if it.snippet else types.InsertTextFormat.PlainText,
+            text_edit=types.TextEdit(
+                range=types.Range(start=types.Position(line=it.start[0], character=it.start[1]),
+                                  end=types.Position(line=it.end[0], character=it.end[1])),
+                new_text=it.new_text),
+        ))
+    return types.CompletionList(is_incomplete=False, items=out)
+
+
+# ---- warm-up: pay the one-off costs when the editor connects, not on the first keystroke
+@server.feature(types.INITIALIZED)
+def initialized(ls: LanguageServer, params) -> None:
+    """Building the DocType schema takes ~1.5s on a warm disk and measured 11s on a cold
+    one. Done lazily it made the FIRST completion arrive after VS Code had already given up
+    on it, which looks exactly like 'suggestions don't work'. Doing it here, in the
+    background, means the first request finds everything ready."""
+    def warm():
+        try:
+            if get_bench_apps_root():
+                _get_schema(ls, "")
+                _get_roles()
+        except Exception as exc:
+            ls.window_log_message(types.LogMessageParams(
+                type=types.MessageType.Warning, message=f"frappe-lint: warm-up failed: {exc!r}"))
+    threading.Thread(target=warm, name="frappe-lint-warmup", daemon=True).start()
+
+
+# ---- code lens: "Pick fields..." above every list of field names in a config
+@server.feature(types.TEXT_DOCUMENT_CODE_LENS, types.CodeLensOptions(resolve_provider=False))
+def code_lens(ls: LanguageServer, params: types.CodeLensParams):
+    uri = params.text_document.uri
+    doc = ls.workspace.get_text_document(uri)
+    if "_CONFIGS" not in doc.source:
+        return []
+    try:
+        lists = _completion.field_lists(doc.source, _get_schema(ls, to_fs_path(uri) or uri))
+    except Exception as exc:
+        ls.window_log_message(types.LogMessageParams(
+            type=types.MessageType.Error, message=f"frappe-lint: code lens failed: {exc!r}"))
+        return []
+    return [types.CodeLens(
+        range=types.Range(start=types.Position(line=d["line"], character=d["character"]),
+                          end=types.Position(line=d["line"], character=d["character"] + 1)),
+        command=types.Command(title=f"$(checklist) Pick fields… · {d['doctype']}",
+                              command="frappeLint.pickFields",
+                              arguments=[uri, d["line"], d["character"], d["label"]]))
+        for d in lists]
+
+
+def _args(args):
+    """pygls hands command arguments either spread or as one list, depending on version."""
+    return list(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else list(args)
+
+
+@server.command("frappe-lint.fieldCandidates")
+def field_candidates(ls: LanguageServer, *args):
+    """Fields the list at (uri, line, character) doesn't have yet -> [{label, detail, documentation}]."""
+    uri, line, char = _args(args)[:3]
+    doc = ls.workspace.get_text_document(uri)
+    items = _completion.pick_candidates(doc.source, line, char, _get_schema(ls, to_fs_path(uri) or uri))
+    return [{"label": i.label, "detail": i.detail, "documentation": i.documentation} for i in items]
+
+
+@server.command("frappe-lint.fieldEdit")
+def field_edit(ls: LanguageServer, *args):
+    """The edit that appends the chosen names to that list -> {start, end, new_text} or null."""
+    uri, line, char, names = _args(args)[:4]
+    return _completion.pick_edit(ls.workspace.get_text_document(uri).source, line, char, list(names))
+
+
+@server.command("frappe-lint.explain")
+def explain_here(ls: LanguageServer, *args):
+    """Plain-language answer to 'why am I not getting suggestions here?' -> [str]."""
+    uri, line, char = _args(args)[:3]
+    doc = ls.workspace.get_text_document(uri)
+    return _completion.explain(doc.source, line, char, _get_schema(ls, to_fs_path(uri) or uri))
+
+
 @server.command("frappe-lint.reloadSchema")
 def reload_schema(ls: LanguageServer, *args) -> None:
     """Drop the cached SchemaIndex and every cached ProjectIndex so the
     next lint pass rebuilds them -- for when a DocType changed elsewhere
     in the bench, or an app's code changed enough to warrant a fresh
     ProjectIndex sooner than the next save."""
-    global _schema_singleton, _warned_no_schema
+    global _schema_singleton, _warned_no_schema, _roles_cache
     _schema_singleton = None
     _warned_no_schema = False
+    _roles_cache = None
     _project_by_root.clear()
     ls.window_show_message(types.ShowMessageParams(
         type=types.MessageType.Info, message="frappe-lint: schema and project caches cleared."))

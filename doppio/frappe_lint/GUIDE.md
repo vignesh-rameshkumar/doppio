@@ -80,6 +80,20 @@ editor so you only see what's new. Cross-file rules (cache invalidation,
 N+1 through a helper) read the last *saved* state of other files, so they
 refresh when you save.
 
+### Writing an API Engine config
+
+Inside `GET_CONFIGS = {...}` / `POST_CONFIGS = {...}` the editor now completes as you type: config keys,
+DocType names, and the **fields of the doctype you already typed in that entry** (whichever key you
+wrote first). Mistakes show up live (`FRP-CFG010`-`CFG023`): unknown or misplaced keys, wrong types, a
+missing `roles`, a `link_field` that isn't in `fields`, a Table field in `fields`, and Factory-era
+keywords (a warning that names the Engine replacement). "Missing key" findings wait until you save, so
+they don't nag while you are mid-sentence. Design notes: README, "Config authoring".
+
+Above every list of field names there is a **`Pick fields… · <DocType>`** code lens: it opens a tick-box
+list of the fields not yet in that list (main, related-parent and child-table lists alike) and adds the
+ones you tick in one go. If suggestions ever don't appear, run **`frappe-lint: Why no suggestions here?`**
+from the command palette; it says why for that exact spot.
+
 ### Showing only some rules
 
 ```bash
@@ -215,7 +229,12 @@ This table is also what `bench lint-rules` prints (all rules, grouped by categor
 
 ### Config registry (POST_CONFIGS / GET_CONFIGS / FIELD_CONFIG style dicts)
 
-A dict literal counts as a config entry when it has both a `"doctype"` and a `"fields"` key.
+`FRP-CFG001`-`CFG004` treat any dict literal with both a `"doctype"` and a `"fields"` key as a config entry.
+`FRP-CFG010`-`CFG023` are stricter: they only judge entries inside a module-level `GET_CONFIGS = {...}` or
+`POST_CONFIGS = {...}` (also `NAME["key"] = {...}` and `NAME.update({...})`), validate them against the API Engine
+contract (`core/api_engine/config_schema.json`), and skip the places CFG002/CFG003 already report. A value that is
+a variable, a call or a `**spread` is never judged. The same contract drives live completion in the editor
+(see README "Config authoring").
 
 | ID | Severity | Tier | What it flags | Suggested fix |
 |---|---|---|---|---|
@@ -223,6 +242,20 @@ A dict literal counts as a config entry when it has both a `"doctype"` and a `"f
 | `FRP-CFG002` | error | B | A `"fields"` entry that isn't on that DocType. | Use the field's real name, or remove it from the list. |
 | `FRP-CFG003` | error | B | A `filters.static` key or `filters.optional` entry that isn't on that DocType. | Use the field's real name, or remove the filter. |
 | `FRP-CFG004` | error | B | The same string key twice in one dict literal. Python silently keeps the last, so the first is dead. | Delete the dead entry, or rename one of the keys if both were meant to exist. |
+| `FRP-CFG010` | warn | B | A key the API Engine doesn't know (a typo, or a leftover). The engine ignores unknown keys silently. | Use the suggested key, or delete it. |
+| `FRP-CFG011` | warn | B | A legacy Factory (v1) keyword (`success_message`, `error_message`, `child_table`, `parent_field`, `is_single`, `rate_per_minute`, `fast_mode`, `validations`...). The API Engine ignores it. | Replace it as the message says (e.g. `custom_messages`, `child_tables`, `rate_limit`), or delete it. |
+| `FRP-CFG012` | error | B | A config value of the wrong type, e.g. `"flat_payload": 1`, a string where a list is required. The engine rejects the whole config. | Use the right type (`True`/`False`, a list, an int). |
+| `FRP-CFG013` | error | B | A value outside what its key allows: `limit` below 1, `sort_order` not ASC/DESC, a custom message over 500 characters. | Use a value the key accepts. |
+| `FRP-CFG014` | error | B | A required key is missing: `roles`, or `doctype`/`fields` on a config that isn't computed-only (GET) or hook-only (POST). The engine skips the config, so the endpoint doesn't exist. | Add the key, or make the config genuinely computed-only / hook-only. |
+| `FRP-CFG015` | warn | B | A real key in the wrong place: a GET-only key in a POST config (or the reverse), or a top-level key nested inside `filters` / a related entry, e.g. `"limit": 1` inside `filters`. The engine ignores it there. | Move it to the level the message names. |
+| `FRP-CFG016` | error | B | A `related_parents[].link_field` that isn't in the config's own `fields`. The join key is never selected, so related data silently comes back empty. | Add the link field to `fields` (it will appear in the response). |
+| `FRP-CFG017` | error | B | An `alias` map the engine rejects: a key not in `fields`, an alias equal to a real field name, two fields sharing an alias, or an empty alias. | Fix the alias map. |
+| `FRP-CFG018` | error | B | A field or doctype that doesn't exist in a location CFG002/CFG003 don't cover: `search_fields`, `sort_by`, `date_field`, `filters.mandatory`/`or_static`, `alias`, `resolvers`, `link_field`/`rel_field`, `return`, `counts`, or a `child_tables` key that isn't a Table field (or whose doctype doesn't match its options). | Use the real name (the message suggests the closest). |
+| `FRP-CFG019` | error | B | A `fields` entry with no database column: a layout field (Section Break, Column Break, HTML...) or a Table field. `fields` becomes a SELECT list, so the query fails. | Remove it; use `child_tables` / `related_parents` for a Table field's rows. |
+| `FRP-CFG020` | warn | B | A POST config with `filters.static`. Static filters are also lookup conditions: a request that doesn't identify a document updates the first record matching them instead of creating one. | Always send `name`/an optional identifier, set `allow_create: False`, or move fixed values to a resolver. |
+| `FRP-CFG021` | warn | B | A POST resolver written as call syntax, e.g. `"frappe.defaults.get_user_default('company')"`. It is not executed; the text itself is written to the field. | Use a dotted function path (`"myapp.utils.default_company"`) or a callable. |
+| `FRP-CFG022` | warn | B | `date_field` names a field that isn't a Date/Datetime. `from_date`/`to_date` compare against it as a date. | Point `date_field` at a Date/Datetime field, or `creation`/`modified`. |
+| `FRP-CFG023` | info | B | The same name listed twice in one config list (e.g. `search_fields`). Harmless; usually a copy-paste slip. | Delete the duplicate. |
 
 ### Performance
 
