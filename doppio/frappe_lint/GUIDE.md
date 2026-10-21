@@ -159,6 +159,7 @@ be suppressed with a reason; see section 5.
                         fields=["name", "status"], limit_page_length=0)
   status_by_name = {r.name: r.status for r in rows}
   ```
+- Ask for the columns you use, not all of them: `fields=["name", "status"]`, not `fields=["*"]` (`FRP-PERF05`).
 - Annotate the parameters of whitelisted functions (`FRP-API002`): they are the endpoint's public contract.
 - Bind SQL values, never interpolate them:
   ```python
@@ -166,7 +167,7 @@ be suppressed with a reason; see section 5.
   ```
   (Binding doesn't help for a table or column name. Don't take those from
   request input at all.)
-- When you suppress something, write *why*: `# frappe-lint: ignore[FRP-SEC002] public health probe`.
+- When you suppress something, write *why*: `# frappe-lint: ignore[FRP-SEC002] public health probe`, on the line or on the comment line directly above it.
 - When a finding looks wrong to you, say so. Either it's a bug in a rule
   (tell a maintainer), or a case the rule can't know about (suppress it).
 - Commit `.frappe_lint_baseline.json` and `frappe_lint.toml` with the app.
@@ -188,15 +189,24 @@ be suppressed with a reason; see section 5.
 ## 5. Silencing a finding, in order of preference
 
 1. **Fix it.**
-2. **One line is a justified exception** → inline ignore, on the *same line
-   the finding is reported on*:
+2. **One line is a justified exception** → inline ignore, on the line the
+   finding is reported on, **or in the comment lines directly above it**:
    ```python
    @frappe.whitelist(allow_guest=True)  # frappe-lint: ignore[FRP-SEC002] public health probe
+
+   # frappe-lint: ignore[FRP-PERF05] -- the backup must keep every column
+   parent_docs = frappe.get_all(doctype, fields=["*"])
    ```
-   Three things to know: the comment on the line *above* does nothing; for a
-   multi-line call it goes on the line where the call *starts*; and it
-   silences only the rule ID you name (other rules on that line still report).
-   An ignore with no reason still works, but raises `FRP-META001`.
+   What counts: the end of the finding's own line, or a block of comment-only
+   lines immediately above it (no blank line and no code in between), so a
+   reason can wrap onto a second comment line, and two ignores can be stacked
+   above a line that triggers two rules. What doesn't: a comment above a blank
+   line; a trailing comment on an earlier line of *code* (it belongs to that
+   code, not the next statement); and a comment above the *start* of a
+   multi-line call when the finding is reported on a later line of it. Put it
+   directly above the line the editor squiggles. An ignore silences only the
+   rule ID you name; other rules on that line still report. An ignore with no
+   reason still works, but raises `FRP-META001` (on the comment's line).
 3. **A rule doesn't suit an app or a folder** → `apps/<app>/frappe_lint.toml`:
    ```toml
    [rules]
@@ -278,6 +288,7 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
 | `FRP-PERF01` | error | B | A DB query written directly in a `for`/`while` body (N+1). A query in the loop's iterable or `else:` runs once and is not flagged; `doc.save()` / `doc.insert()` aren't counted as queries. | Query once before the loop with `filters={"name": ["in", names]}`, build a dict, and look up inside the loop (example in section 4). |
 | `FRP-PERF04` | error | B | A loop that calls a project function which runs a DB query, directly or through other project functions (N+1 one call away). Resolves plain-name calls to functions in the same file or imported from the same app; cached helpers count as not querying. | Bulk-fetch before the loop and pass the data into the helper, or give the helper a version that takes the whole list. If the loop is genuinely tiny or bounded, suppress with a reason saying why. |
 | `FRP-PERF02` | info | B | `get_all` / `get_list` with no `limit_page_length` / `limit`. Fine on a small table today; loads the whole table as it grows. | Add `limit_page_length=<n>`, or paginate. `limit_page_length=0` is fine when your filter already bounds the result. |
+| `FRP-PERF05` | warn | B | `get_all` / `get_list` / `db.get_all` / `db.get_list` with `fields=["*"]` (also the string `fields="*"`, a tuple, or a table-qualified `tabX.*` or `p.*`), which selects every column of the DocType. One finding per call, on the `*` itself. `count(*)`-style aggregates are not select-all and are never flagged. Only the `fields=` keyword is checked: a variable, a positional argument, `db.get_value(dt, name, "*")` and config-registry `fields` lists are not. | List only the fields you use: `fields=["name", "status"]`. If every column really is needed (a backup or export command, say), suppress with a reason (on the line with the `*`, or directly above it, even in a multi-line call), or turn the rule off for that folder with `paths` in `frappe_lint.toml`. |
 
 ### Transactions
 

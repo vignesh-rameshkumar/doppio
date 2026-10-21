@@ -17,6 +17,15 @@ Two fixture layouts, auto-detected per rule:
   so cross-file rules (cache invalidation, hooks.py dotted-path
   resolution) don't leak state between the bad case and the good case.
 
+Optional exact-line markers: a bad fixture line carrying `# expect: FRP-X`
+declares "this rule must report on THIS line, once". When a rule's bad
+files contain any such marker, the rule must report on exactly the marked
+lines -- no fewer (a spelling that stopped being caught), no more, and not
+twice for one thing. Without markers the check is only "fires at least
+once", which can't notice one of several spellings quietly going
+unreported; use markers for any rule whose bad case lists several shapes.
+Fixtures with no markers are unaffected.
+
 Covers both rule tiers: Tier B (Python classes, via the shared schema +
 per-side ProjectIndex) and Tier A (YAML rules in rules.d/, via
 run_yaml_rules scoped to just the one rule under test).
@@ -27,7 +36,9 @@ Run: bench lint-selftest
 from __future__ import annotations
 
 import ast
+import collections
 import os
+import re
 import sys
 
 from doppio.frappe_lint.engine import ProjectIndex, RuleContext, registered_rules
@@ -62,6 +73,25 @@ def _hits_for_side(rule_id: str, files: list[str], root: str, schema: SchemaInde
         else:
             out.extend(d for d in run_yaml_rules([yaml_rule], path, tree) if d.rule_id == rule_id)
     return out
+
+
+_EXPECT = re.compile(r"#\s*expect:\s*(.+?)\s*$")
+
+
+def _expected_hits(rule_id: str, files: list[str]) -> tuple[collections.Counter, int]:
+    """({(path, line): how many times}, markers seen at all) for lines marked
+    `# expect: <rule_id>`. The second number exists so a fixture whose markers
+    all name some OTHER rule (a typo) can be told apart from one with no markers."""
+    expected: collections.Counter = collections.Counter()
+    seen = 0
+    for path in files:
+        with open(path, encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                m = _EXPECT.search(line)
+                if m:
+                    seen += 1
+                    expected[(path, lineno)] += [x.strip() for x in m.group(1).split(",")].count(rule_id)
+    return +expected, seen   # +counter drops zero counts (markers naming other rules)
 
 
 def main(apps_root: str | None) -> int:
@@ -109,7 +139,27 @@ def main(apps_root: str | None) -> int:
             failures.append(f"{rule_id}: the good case triggered the rule (false positive) at "
                              f"{[(d.file, d.line) for d in good_hits]}")
             status = "FAIL"
-        print(f"[{status}] {rule_id}: bad -> {len(bad_hits)} hit(s), good -> {len(good_hits)} hit(s)")
+        expected, markers_seen = _expected_hits(rule_id, bad_files)
+        if markers_seen and not expected:
+            # Markers exist but none name this rule: almost certainly a typo'd
+            # rule ID. Falling back to "at least one hit" here would silently
+            # discard the exactness the markers were written to enforce.
+            failures.append(f"{rule_id}: the bad fixture has {markers_seen} `# expect:` marker(s) but "
+                            f"none name {rule_id} -- typo in the rule ID?")
+            status = "FAIL"
+        if expected:
+            actual = collections.Counter((d.file, d.line) for d in bad_hits)
+            show = lambda c: sorted((os.path.basename(f), n) for (f, n) in c)  # noqa: E731
+            if expected - actual:
+                failures.append(f"{rule_id}: expected a finding at {show(expected - actual)} "
+                                f"(marked `# expect:`) and got none")
+                status = "FAIL"
+            if actual - expected:
+                failures.append(f"{rule_id}: unexpected or duplicate finding at {show(actual - expected)} "
+                                f"-- no `# expect:` marker accounts for it")
+                status = "FAIL"
+        exact = " [exact lines]" if expected else ""
+        print(f"[{status}] {rule_id}: bad -> {len(bad_hits)} hit(s), good -> {len(good_hits)} hit(s){exact}")
 
     print()
     if failures:

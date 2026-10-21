@@ -55,7 +55,13 @@ def main() -> int:
         else:
             failures.append(f"{label}: expected an error, got none (would have printed an empty report)")
 
-    perf = {"FRP-PERF01", "FRP-PERF02", "FRP-PERF04"}
+    # Derived from the registry by plain string prefix (an independent route from
+    # the regex the matcher uses), not hardcoded: a literal list here would have
+    # to be edited every time a rule joins the category. The size check stops it
+    # silently degenerating into "the empty set equals the empty set".
+    perf = {i for i in all_rule_ids(_RULES_DIR) if i.startswith("FRP-PERF")}
+    if len(perf) < 3:
+        failures.append(f"expected the PERF category to hold several rules, found {sorted(perf)}")
 
     expect("category", _selected(["PERF"]), perf)
     expect("category, lower case", _selected(["perf"]), perf)
