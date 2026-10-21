@@ -36,3 +36,30 @@ def query_in_for_else_runs_once(ids):
         pass
     else:
         frappe.get_all("AGK_Projects", limit_page_length=0)   # else runs once, after the loop
+
+
+def comprehension_first_iterable_runs_once():
+    # the first `for ... in` of a comprehension is evaluated ONCE, like a for-loop's iterable
+    return [r.name for r in frappe.get_all("AGK_Projects", fields=["name"], limit_page_length=0)]
+
+
+def dict_comprehension_over_one_query():
+    rows = frappe.get_all("AGK_Projects", fields=["name", "status"], limit_page_length=0)
+    return {r.name: r.status for r in rows}
+
+
+def generator_over_one_query():
+    return any(r.status == "Open" for r in frappe.get_all("AGK_Projects", fields=["status"], limit_page_length=0))
+
+
+def comprehension_without_any_query(names):
+    return [n.upper() for n in names if n]
+
+
+def comprehension_in_a_function_that_queries_elsewhere(names):
+    status = frappe.db.get_value("AGK_Projects", "PROJ-0001", "status")   # not in the comprehension
+    return [status for _ in names]
+
+
+def query_in_a_lambda_default_is_not_modelled(names):
+    return sorted(names, key=lambda n: n)

@@ -24,6 +24,7 @@ lines -- no fewer (a spelling that stopped being caught), no more, and not
 twice for one thing. Without markers the check is only "fires at least
 once", which can't notice one of several spellings quietly going
 unreported; use markers for any rule whose bad case lists several shapes.
+Several rules: `# expect: FRP-A, FRP-B`; a note may follow ` -- `.
 Fixtures with no markers are unaffected.
 
 Covers both rule tiers: Tier B (Python classes, via the shared schema +
@@ -90,7 +91,8 @@ def _expected_hits(rule_id: str, files: list[str]) -> tuple[collections.Counter,
                 m = _EXPECT.search(line)
                 if m:
                     seen += 1
-                    expected[(path, lineno)] += [x.strip() for x in m.group(1).split(",")].count(rule_id)
+                    ids = m.group(1).split(" -- ")[0]      # anything after ` -- ` is a human note
+                    expected[(path, lineno)] += [x.strip() for x in ids.split(",")].count(rule_id)
     return +expected, seen   # +counter drops zero counts (markers naming other rules)
 
 

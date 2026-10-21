@@ -409,6 +409,118 @@ def main() -> int:
             finally:
                 stale.shutdown()
 
+        # --- 12. quick fixes for the CODE rules, over the real protocol -------------------------------
+        code_src = ('import frappe\n\n\n'
+                    '@frappe.whitelist()\n'
+                    'def names():\n'
+                    '    note = "caf\u00e9 \U0001f6ab"; rows = frappe.get_all("ToDo", fields=["name"])\n'
+                    '    return note, rows\n')
+        code_path = os.path.join(tmpdir, "_smoke_codefix.py")
+        with open(code_path, "w", encoding="utf-8") as f:
+            f.write(code_src)
+        code_uri = _uri(code_path)
+        new_client = LspClient(server_cmd)          # a current extension: reports 0.6.0, so it can run prompts
+        try:
+            new_client.request("initialize", {"processId": os.getpid(), "rootUri": None, "capabilities": {},
+                                              "initializationOptions": {"clientVersion": "0.6.0"}})
+            new_client.notify("initialized", {})
+            n0 = new_client.notification_count()
+            new_client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": code_uri, "languageId": "python", "version": 1, "text": code_src}})
+            cdiags = new_client.wait_for_diagnostics(code_uri, after=n0, timeout=30.0)
+            codes = sorted(d.get("code") for d in cdiags)
+            if "FRP-API001" in codes and "FRP-PERF02" in codes:
+                print(f"[ok] code rules publish diagnostics on a file with no config: {codes}")
+            else:
+                failures.append(f"code fixes: expected API001 + PERF02, got {codes}")
+
+            perf02 = next((d for d in cdiags if d.get("code") == "FRP-PERF02"), None)
+            line1 = code_src.split("\n")[5]
+            # the squiggle must start at the call -- UTF-16 column, with an emoji (2 units) in front of it
+            want_col = len(line1[:line1.index("frappe.get_all")].encode("utf-16-le")) // 2
+            if perf02 and perf02["range"]["start"]["character"] == want_col:
+                print(f"[ok] squiggle column is in UTF-16 units after non-ASCII text (col {want_col}, not the byte offset)")
+            else:
+                failures.append(f"UTF-16 column: got {perf02 and perf02['range']['start']}, want character {want_col}")
+
+            def code_actions(diag_list, rng):
+                return new_client.request("textDocument/codeAction", {
+                    "textDocument": {"uri": code_uri}, "range": rng,
+                    "context": {"diagnostics": diag_list, "only": ["quickfix"]}}, timeout=15.0).get("result") or []
+
+            api001 = next((d for d in cdiags if d.get("code") == "FRP-API001"), None)
+            acts = code_actions([api001], api001["range"]) if api001 else []
+            titles = [a["title"] for a in acts]
+            post = next((a for a in acts if a["title"].startswith('Add methods=["POST"]')), None)
+            get = next((a for a in acts if a["title"].startswith('Add methods=["GET"]')), None)
+            if post and get and post.get("isPreferred") is None and get.get("isPreferred") and "edit" in get:
+                fixed = apply_workspace_edit(code_src, code_uri, get["edit"])
+                try:
+                    import ast as _ast
+                    _ast.parse(fixed)
+                    okf = '@frappe.whitelist(methods=["GET"])' in fixed
+                except SyntaxError:
+                    okf = False
+                (print("[ok] quick fix API001: GET (preferred: this function only reads) and POST offered; applying GET gives valid code")
+                 if okf else failures.append(f"API001 fix produced {fixed!r}"))
+            else:
+                failures.append(f"API001 quick fix: {titles}")
+            if any(t.startswith("Suppress FRP-API001") for t in titles):
+                print("[ok] every finding also offers 'Suppress ... with a reason'")
+            else:
+                failures.append(f"suppress action missing: {titles}")
+
+            acts = code_actions([perf02], perf02["range"]) if perf02 else []
+            limit = next((a for a in acts if a["title"].startswith("Add limit_page_length")), None)
+            if limit and "command" in limit and limit["command"]["command"] == "frappeLint.applyFix" and "edit" not in limit:
+                uri_a, ref, fix_id = limit["command"]["arguments"]
+                prompt = new_client.request("workspace/executeCommand", {"command": "frappe-lint.fixPrompt",
+                                            "arguments": [uri_a, ref, fix_id]}, timeout=30.0).get("result")
+                bad = new_client.request("workspace/executeCommand", {"command": "frappe-lint.fixEdit",
+                                         "arguments": [uri_a, ref, fix_id, "lots"]}, timeout=30.0).get("result") or {}
+                good = new_client.request("workspace/executeCommand", {"command": "frappe-lint.fixEdit",
+                                          "arguments": [uri_a, ref, fix_id, "40"]}, timeout=30.0).get("result") or {}
+                if prompt and prompt.get("kind") == "int" and prompt.get("value") == "100" and "whole number" in bad.get("error", ""):
+                    print("[ok] prompt fix: the server says what to ask (a number, default 100) and refuses 'lots' with a reason")
+                else:
+                    failures.append(f"prompt fix: prompt={prompt} bad={bad}")
+                if good.get("edits"):
+                    e = good["edits"][0]
+                    text = code_src.split("\n")[e["start"][0]]
+                    u16 = text.encode("utf-16-le")
+                    applied = (u16[:e["start"][1] * 2] + e["new_text"].encode("utf-16-le") + u16[e["end"][1] * 2:]).decode("utf-16-le")
+                    if applied.endswith('fields=["name"], limit_page_length=40)') and "caf\u00e9 \U0001f6ab" in applied:
+                        print("[ok] prompt fix: answer 40 -> one insertion at the right UTF-16 position, text before it untouched")
+                    else:
+                        failures.append(f"prompt fix edit produced {applied!r}")
+                else:
+                    failures.append(f"prompt fix: no edits for a valid answer: {good}")
+            else:
+                failures.append(f"PERF02 action should carry a frappeLint.applyFix command and no edit: {acts}")
+        finally:
+            new_client.shutdown()
+
+        old_client = LspClient(server_cmd)          # 0.3.1: no applyFix command -> only fixes that need no answer
+        try:
+            old_client.request("initialize", {"processId": os.getpid(), "rootUri": None, "capabilities": {},
+                                              "initializationOptions": {"clientVersion": "0.3.1"}})
+            old_client.notify("initialized", {})
+            n0 = old_client.notification_count()
+            old_client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": code_uri, "languageId": "python", "version": 1, "text": code_src}})
+            odiags = old_client.wait_for_diagnostics(code_uri, after=n0, timeout=30.0)
+            allacts = []
+            for d in odiags:
+                allacts += old_client.request("textDocument/codeAction", {
+                    "textDocument": {"uri": code_uri}, "range": d["range"],
+                    "context": {"diagnostics": [d], "only": ["quickfix"]}}, timeout=15.0).get("result") or []
+            if allacts and all("command" not in a for a in allacts) and any("Add methods=" in a["title"] for a in allacts):
+                print(f"[ok] older extension: {len(allacts)} fixes offered, none of them needs a prompt it couldn't show")
+            else:
+                failures.append(f"old client got {[(a['title'], 'command' in a) for a in allacts]}")
+        finally:
+            old_client.shutdown()
+
     finally:
         client.shutdown()
         shutil.rmtree(tmpdir, ignore_errors=True)

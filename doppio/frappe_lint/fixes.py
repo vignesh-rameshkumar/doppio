@@ -135,7 +135,8 @@ def append_items(t: _Text, container, texts: list[str]):
         if m:
             trailing = bool(m.group(2))
             body = (",\n" + indent).join(texts)
-            new = "," + m.group(3) + "\n" + indent + body + ("," if trailing else "")
+            gap = "" if trailing else m.group(1)                  # `x  # note`: keep the gap before the comment
+            new = "," + gap + m.group(3) + "\n" + indent + body + ("," if trailing else "")
             return [(last_end, le, new)]
     # single line (or the closing bracket shares the last item's line): insert right after the item / comma
     j = last_end

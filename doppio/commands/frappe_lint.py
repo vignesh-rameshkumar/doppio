@@ -171,8 +171,8 @@ def lint_rules(selector):
 def lint_selftest():
     """Run the bad.py/good.py fixture pairs shipped with every rule -- the
     check that stops a rule shipping with an unverified false-positive rate
-    -- plus the baseline-portability, VS Code packaging, docs-catalog and
-    --rule selector regression tests."""
+    -- plus the baseline-portability, VS Code packaging, docs-catalog,
+    --rule selector, suppression-placement and quick-fix regression tests."""
     from doppio.frappe_lint.fixtures.run_fixture_tests import main as run_fixtures
     from doppio.frappe_lint.selftest_baseline import main as run_baseline_test
     from doppio.frappe_lint.selftest_docs import main as run_docs_test
@@ -184,10 +184,11 @@ def lint_selftest():
     from doppio.frappe_lint.selftest_fixes import main as run_fixes_test
     from doppio.frappe_lint.selftest_scaffold import main as run_scaffold_test
     from doppio.frappe_lint.selftest_suppressions import main as run_suppress_test
+    from doppio.frappe_lint.selftest_code_fixes import main as run_code_fixes_test
     results = [run_fixtures(_apps_root()), run_baseline_test(), run_vsix_test(), run_docs_test(),
                run_rule_filter_test(), run_contract_test(_apps_root()), run_completion_test(_apps_root()),
                run_parity_test(_apps_root()), run_fixes_test(_apps_root()), run_scaffold_test(_apps_root()),
-               run_suppress_test()]
+               run_suppress_test(), run_code_fixes_test(_apps_root())]
     sys.exit(1 if any(results) else 0)
 
 

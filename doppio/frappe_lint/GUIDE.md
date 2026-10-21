@@ -102,6 +102,34 @@ mechanical: change a typo'd key or field name to the suggestion, rename or conve
 the join key to `fields`, drop a Table field or a duplicate. Fixes that need judgement (a resolver written as
 call syntax, a `date_field` that isn't a date) get a message and no button.
 
+**Quick fixes for code rules.** The same lightbulb (or Ctrl+.) works on every other finding. Some fixes
+change the code at once; some first ask you one question in an input box (the question, a sensible default,
+and a refusal with the reason if the answer is unusable, so nothing broken is ever written). One undo reverts a fix.
+
+| Finding | Fix offered | Asks you |
+|---|---|---|
+| `FRP-API001` no `methods=` | Add `methods=["GET"]` or `["POST"]`, the likelier one first (a function that saves/inserts/deletes is offered POST first). The title says callers must use that verb. | nothing |
+| `FRP-SEC002` `allow_guest=True` | Remove it. | nothing |
+| `FRP-SEC004` hardcoded secret | Replace the literal with `frappe.conf.get("<name>")` (put the value in `site_config.json` first, and rotate the old one), or drop a literal fallback/default. | nothing |
+| `FRP-ERR001` bare `except:` | `except Exception:`. When the body is just `pass`, it also logs, in one step. | the log message, if the body is `pass` |
+| `FRP-ERR003` `except X: pass` | Replace `pass` with `frappe.log_error(title="<your message>")` (the traceback is attached automatically) and add `import frappe` if missing. | the Error Log message (max 140 chars) |
+| `FRP-OBS001` `print(x)` | `frappe.logger().info(x)` (single-argument prints only). | nothing |
+| `FRP-TXN001` commit in a whitelisted function | Delete the `frappe.db.commit()`. | nothing |
+| `FRP-TXN002` commit in a loop | Move it to just after the loop (only when it is directly in the loop body). | nothing |
+| `FRP-PERF02` no limit | Add `limit_page_length=<n>`. | the number (default 100; 0 = deliberately unlimited) |
+| `FRP-PERF05` `fields=["*"]` | Replace `*` with the fields you tick (a list of the DocType's columns), or type names when the DocType isn't known. | which fields |
+| `FRP-PERF06` `get_doc(...).field` | `frappe.db.get_value(doctype, name, "field")`. The title warns it returns `None` instead of raising when the record is missing. | nothing |
+| `FRP-NET001` no timeout | Add `timeout=<seconds>`. | the number (default 30) |
+| `FRP-CACHE001` no TTL | Add `expires_in_sec=<seconds>` (`ex=` for `.set`). | the number (default 3600) |
+| `FRP-API002` unannotated parameters | Annotate them: type taken from the default (`=1` → `int`, `="x"` → `str`, `=True` → `bool`, ...), otherwise `Any` (and `from typing import Any` is added). | nothing |
+| `FRP-SCH001`-`SCH003` unknown name | Change it to the suggested name. For a DocType typo this is only offered when the suggestion also has every field the call uses. | nothing |
+| `FRP-META001` ignore with no reason | Add the reason. | the reason |
+| **any rule** | **Suppress `FRP-X` with a reason…**: inserts `# frappe-lint: ignore[FRP-X] <reason>` on the line above, same indentation. | the reason (required) |
+
+A fix is only offered when it is safe: no "suppress" inside a multi-line string, no commit move out of an
+`if`, no guess at a `get_doc` variable's fields. Older VS Code extensions (before 0.6.0) get only the fixes that
+need no answer; `bench lint-vscode-install` and reload the window to get the rest.
+
 **New config from a DocType.** Above every `GET_CONFIGS = {` / `POST_CONFIGS = {` is a
 `New GET config from DocType…` lens (also in the command palette). Pick the DocType, tick the fields
 (pre-ticked from the DocType's list view / required fields), name it; a complete entry is inserted in the
@@ -118,7 +146,7 @@ bench lint core --rule sec --format json     # case doesn't matter; combines wit
 ```
 
 A selector is a **category** (the letters of an ID: `SEC`, `SCH`, `CFG`, `PERF`,
-`TXN`, `CACHE`, `ERR`, `API`, `OBS`, `HYG`, `META`) or one **rule**. Numbers are
+`TXN`, `CACHE`, `NET`, `ERR`, `API`, `OBS`, `HYG`, `META`) or one **rule**. Numbers are
 compared as numbers, so `PERF004`, `PERF04` and `perf4` are the same rule. A
 selector that matches nothing is an **error** (with a "did you mean"), not an
 empty report, so a typo can't look like a clean run.
@@ -160,6 +188,9 @@ be suppressed with a reason; see section 5.
   status_by_name = {r.name: r.status for r in rows}
   ```
 - Ask for the columns you use, not all of them: `fields=["name", "status"]`, not `fields=["*"]` (`FRP-PERF05`).
+- Read several fields of one record with one call: `frappe.db.get_value("Project", name, ["status", "owner"], as_dict=True)`, not one call per field (`FRP-PERF07`); and use `get_value` instead of `frappe.get_doc(...)` when you only want a field (`FRP-PERF06`).
+- Give every outbound HTTP call a timeout: `requests.get(url, timeout=30)` (`FRP-NET001`).
+- Keep credentials out of the source: `frappe.conf.get("fleet_api_key")` (from `site_config.json`) or a Password field (`FRP-SEC004`).
 - Annotate the parameters of whitelisted functions (`FRP-API002`): they are the endpoint's public contract.
 - Bind SQL values, never interpolate them:
   ```python
@@ -181,6 +212,8 @@ be suppressed with a reason; see section 5.
   use an inline ignore, or downgrade it.
 - Don't build SQL with f-strings, `.format()` or `%` from anything a request
   can influence (`FRP-SEC001`).
+- Don't paste an API key, token or password into code, not even "temporarily"
+  (`FRP-SEC004`). Once committed it is in git history; rotate it.
 - Don't edit `.frappe_lint_schema_cache.json` by hand. Regenerate it.
 - Don't add `allow_guest=True` to reach for a quick demo; it's an error for a
   reason.
@@ -240,6 +273,7 @@ This table is also what `bench lint-rules` prints (all rules, grouped by categor
 | ID | Severity | Tier | What it flags | Suggested fix |
 |---|---|---|---|---|
 | `FRP-SEC001` | error | B | `frappe.db.sql()` built with an f-string / `.format()` / `%` from a value that traces back to a whitelisted function's parameter or `frappe.form_dict` / `request.args`. | Pass values as bound parameters: `frappe.db.sql("... WHERE name = %(name)s", {"name": name})`. A table or column name can't be bound, so never take one from request input; check it against an allow-list. |
+| `FRP-SEC004` | error | B | A password, token, API key or secret written into the source as a string literal: an assignment, keyword argument, dict key or parameter default whose NAME says it is a credential (`password`, `secret`, `token`, `api_key`, `private_key`...) and whose value looks like one (no spaces, not a URL or placeholder, not a plain lowercase field name, has a digit or symbol); a literal fallback such as `conf.get("k") or "hunter2"` or `os.environ.get("K", "hunter2")`; and, whatever the name, a string shaped like a GitHub/AWS/Slack key, a PEM private key, or `Bearer <token>`. Reported on the literal. Test files (`test_*.py`, `/tests/`) are skipped. | Read it from `site_config.json` (`frappe.conf.get("name")`), a Password field (`get_password`) or the environment, and rotate the one that was committed. |
 | `FRP-SEC002` | error | A | `@frappe.whitelist(allow_guest=True)`: the endpoint is reachable without logging in. | Remove `allow_guest=True`. If the endpoint really is public, keep it, add `methods=[...]`, validate every input, and suppress with a reason. |
 
 ### Schema (names that must exist)
@@ -285,10 +319,19 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
 
 | ID | Severity | Tier | What it flags | Suggested fix |
 |---|---|---|---|---|
-| `FRP-PERF01` | error | B | A DB query written directly in a `for`/`while` body (N+1). A query in the loop's iterable or `else:` runs once and is not flagged; `doc.save()` / `doc.insert()` aren't counted as queries. | Query once before the loop with `filters={"name": ["in", names]}`, build a dict, and look up inside the loop (example in section 4). |
-| `FRP-PERF04` | error | B | A loop that calls a project function which runs a DB query, directly or through other project functions (N+1 one call away). Resolves plain-name calls to functions in the same file or imported from the same app; cached helpers count as not querying. | Bulk-fetch before the loop and pass the data into the helper, or give the helper a version that takes the whole list. If the loop is genuinely tiny or bounded, suppress with a reason saying why. |
+| `FRP-PERF01` | error | B | A DB query written directly in a `for`/`while` body, or in a list/set/dict comprehension or generator expression (N+1). A query in the loop's iterable or `else:`, or in a comprehension's first `for ... in`, runs once and is not flagged; `doc.save()` / `doc.insert()` aren't counted as queries. | Query once before the loop with `filters={"name": ["in", names]}`, build a dict, and look up inside the loop (example in section 4). |
+| `FRP-PERF04` | error | B | A loop (or comprehension / generator expression) that calls a project function which runs a DB query, directly or through other project functions (N+1 one call away). Resolves plain-name calls to functions in the same file or imported from the same app; cached helpers count as not querying. | Bulk-fetch before the loop and pass the data into the helper, or give the helper a version that takes the whole list. If the loop is genuinely tiny or bounded, suppress with a reason saying why. |
 | `FRP-PERF02` | info | B | `get_all` / `get_list` with no `limit_page_length` / `limit`. Fine on a small table today; loads the whole table as it grows. | Add `limit_page_length=<n>`, or paginate. `limit_page_length=0` is fine when your filter already bounds the result. |
 | `FRP-PERF05` | warn | B | `get_all` / `get_list` / `db.get_all` / `db.get_list` with `fields=["*"]` (also the string `fields="*"`, a tuple, or a table-qualified `tabX.*` or `p.*`), which selects every column of the DocType. One finding per call, on the `*` itself. `count(*)`-style aggregates are not select-all and are never flagged. Only the `fields=` keyword is checked: a variable, a positional argument, `db.get_value(dt, name, "*")` and config-registry `fields` lists are not. | List only the fields you use: `fields=["name", "status"]`. If every column really is needed (a backup or export command, say), suppress with a reason (on the line with the `*`, or directly above it, even in a multi-line call), or turn the rule off for that folder with `paths` in `frappe_lint.toml`. |
+
+| `FRP-PERF06` | warn | B | `frappe.get_doc(doctype, name)` used only to read one field: `frappe.get_doc("Project", p).status`, or `doc = frappe.get_doc(...)` whose only other use is a single `doc.status`. `get_doc` loads the whole row and every child table; `get_value` is one narrow query. Not flagged: child-table or controller attributes, a variable that is passed on / called / assigned to / returned, `get_cached_doc`, `get_doc({...})`, and a `get_doc` inside a `try` that catches `DoesNotExistError`. | `frappe.db.get_value("Project", p, "status")`. It returns `None` for a missing record instead of raising, so check for that if you relied on the error. |
+| `FRP-PERF07` | warn | B | The same record read with `frappe.db.get_value` more than once in one function (same first two arguments, by text), e.g. `status` then `owner` of the same project: one query per field. Reported on the 2nd and later reads. Not flagged when a name in the key is reassigned between the reads, something writes in between (`db.set_value`, `db.sql`, `doc.save()`, commit...), the reads are in different branches of one `if`/`try`, or the first read's branch always returns. | One call for all the fields: `frappe.db.get_value("Project", p, ["status", "owner"], as_dict=True)`. |
+
+### Network
+
+| ID | Severity | Tier | What it flags | Suggested fix |
+|---|---|---|---|---|
+| `FRP-NET001` | warn | B | `requests.get/post/put/patch/delete/head/options/request(...)`, or the same on a `requests.Session()`, with no `timeout=`. `requests` waits forever by default, so one vendor that stops answering ties up a worker. A call that passes `**kwargs` is not flagged. | Add `timeout=<seconds>`, e.g. `timeout=30`. |
 
 ### Transactions
 
@@ -334,7 +377,7 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
 ### Reserved IDs (designed but not built, or deliberately dropped; do not reuse)
 
 - Planned: `FRP-SCH004` (attribute access on a `get_doc()` result checked against its DocType), `FRP-SCH005` (a Link field's value checked against its target DocType), `FRP-SEC003` (whitelisted function with no permission check), `FRP-SEC005` (`get_all` where `get_list` would respect permissions), `FRP-CACHE002` (very long TTL with no invalidation), `FRP-CACHE003` (cache key with no namespace prefix).
-- Skipped on purpose: `FRP-PERF03` (`get_doc` where `db.get_value` would do: too heuristic), `FRP-ERR002` (`except Exception:` with no logging: far too noisy), `FRP-CFG005` (checks one app's own config validator: doesn't generalize).
+- Skipped on purpose: `FRP-PERF03` (the first, broader take on "`get_doc` where `db.get_value` would do": too heuristic; a narrower rule that only fires on the clear cases shipped under Performance instead), `FRP-ERR002` (`except Exception:` with no logging: far too noisy), `FRP-CFG005` (checks one app's own config validator: doesn't generalize).
 - Not possible here: `FRP-CFG006` (a `roles` entry naming a Role that doesn't exist: Roles are database rows, and this tool never touches a database).
 
 ## 7. What it can't see
@@ -344,8 +387,14 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
 - Fields added by **Custom Field** fixtures or Property Setters aren't in the
   schema (it reads each DocType's own JSON). If a field you know exists is
   reported as unknown for that reason, suppress it with a reason.
-- N+1 through `self.method()`, `obj.method()`, or inside a list/generator
-  comprehension is not detected. Only plain-name function calls resolve.
+- N+1 through `self.method()` or `obj.method()` is not detected. Only
+  plain-name function calls resolve. (Comprehensions and generator
+  expressions are checked like loops.)
+- `FRP-PERF07` compares the first two arguments of `get_value` by their text,
+  so `p` and `row.project` are different records to it even if they are the same
+  value at runtime, and a duplicate hidden behind a helper isn't seen.
+- `FRP-SEC004` goes by names and shapes: a secret in a variable called `x`,
+  or built at runtime, is invisible to it.
 - Data-flow rules (`FRP-SEC001`) follow a value within one function. They
   won't connect a parameter passed into a helper that interpolates it.
 - It reads files from disk. In the editor, other files count as of their
@@ -368,3 +417,8 @@ a variable, a call or a `**spread` is never judged. The same contract drives liv
    suggested fix**. `bench lint-selftest` fails if the catalog and the registry
    disagree on a rule's ID, severity or tier, or if a row has no fix, so a rule
    can't ship undocumented. `bench lint-rules` will then print it automatically.
+7. If the right fix is mechanical (or you can ask for the one missing piece),
+   add a builder to `code_fixes.py` and a golden before/after case to
+   `selftest_code_fixes.py`. That test applies every fix to the rule's bad
+   fixture and to a sample of real bench code, and fails if the result doesn't
+   parse, still has the finding, or has a new one.

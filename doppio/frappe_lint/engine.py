@@ -35,6 +35,9 @@ class Diagnostic:
     col: int | None = None
     end_line: int | None = None
     end_col: int | None = None
+    # Machine-readable extras a quick fix needs but the message only has as prose (e.g. WHICH name
+    # was unknown, for the did-you-mean fix). Never part of a finding's identity or of reports.
+    detail: dict | None = None
 
 
 class RuleContext:
@@ -49,14 +52,30 @@ class RuleContext:
         self.tree = tree
         self.schema = schema
         self.project = project_index
+        self._parents: dict[int, ast.AST] | None = None
+
+    @property
+    def parents(self) -> dict[int, ast.AST]:
+        """id(node) -> its parent node, built on first use (most rules never need it)."""
+        if self._parents is None:
+            self._parents = {id(child): parent for parent in ast.walk(self.tree)
+                             for child in ast.iter_child_nodes(parent)}
+        return self._parents
+
+    def ancestors(self, node: ast.AST):
+        """node's parent, grandparent, ... up to the Module."""
+        parent = self.parents.get(id(node))
+        while parent is not None:
+            yield parent
+            parent = self.parents.get(id(parent))
 
     def diag(self, node: ast.AST, message: str, rule_id: str, severity: str = "warn",
-              fix: str | None = None) -> Diagnostic:
+              fix: str | None = None, detail: dict | None = None) -> Diagnostic:
         return Diagnostic(rule_id=rule_id, message=message, file=self.path,
                            line=getattr(node, "lineno", 0), severity=severity, fix=fix,
                            col=getattr(node, "col_offset", None),
                            end_line=getattr(node, "end_lineno", None),
-                           end_col=getattr(node, "end_col_offset", None))
+                           end_col=getattr(node, "end_col_offset", None), detail=detail)
 
     def suggest_closest(self, name: str, candidates) -> str | None:
         matches = get_close_matches(name, list(candidates), n=1, cutoff=0.6)
@@ -236,8 +255,18 @@ DB_QUERY_CALLS = frozenset({
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+LOOPS = (ast.For, ast.AsyncFor, ast.While) + COMPREHENSIONS
+
+
+def loop_word(loop: ast.AST) -> str:
+    """What to call this construct in a message: 'loop' or 'comprehension'."""
+    return "comprehension" if isinstance(loop, COMPREHENSIONS) else "loop"
+
+
 def per_iteration_nodes(loop: ast.AST):
-    """Every node that is evaluated once PER ITERATION of a for/while loop.
+    """Every node that is evaluated once PER ITERATION of a for/while loop
+    or a comprehension / generator expression.
 
     Not ast.walk(loop): that also visits a for-loop's iterable
     (`for r in frappe.get_all(...)` -- evaluated once, before the first
@@ -246,17 +275,29 @@ def per_iteration_nodes(loop: ast.AST):
     reference app's 80 PERF01 hits were exactly that. A while-loop's test,
     by contrast, IS re-evaluated every iteration, so it's included.
 
+    A comprehension is the same shape: the FIRST generator's iterable runs
+    once (`[x for x in frappe.get_all(...)]` is fine); the element
+    expression, every `if` filter, and the iterable of any later generator
+    (`for a in A for b in frappe.get_all(..., a)`) run per iteration.
+
     A loop nested inside this one is still walked in full: its iterable is
     evaluated once per iteration of the OUTER loop, which is the N+1 the
     outer loop is responsible for."""
-    parts = list(loop.body)
-    if isinstance(loop, ast.While):
-        parts.append(loop.test)
+    if isinstance(loop, COMPREHENSIONS):
+        parts = [loop.key, loop.value] if isinstance(loop, ast.DictComp) else [loop.elt]
+        for i, gen in enumerate(loop.generators):
+            if i:
+                parts.append(gen.iter)
+            parts.extend(gen.ifs)
+    else:
+        parts = list(loop.body)
+        if isinstance(loop, ast.While):
+            parts.append(loop.test)
     for part in parts:
         yield from ast.walk(part)
 
 
-def _walk_own_scope(node: ast.AST):
+def walk_own_scope(node: ast.AST):
     """Like ast.walk, but doesn't descend into nested function/class/lambda
     bodies -- a query inside an inner def isn't run by merely calling the
     outer function."""
@@ -287,7 +328,7 @@ def _func_facts(node) -> _FuncFacts:
     all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
     if any("cache" in a.arg.lower() for a in all_args):
         facts.cached = True
-    for n in _walk_own_scope(node):
+    for n in walk_own_scope(node):
         if not isinstance(n, ast.Call):
             continue
         name = safe_unparse(n.func)

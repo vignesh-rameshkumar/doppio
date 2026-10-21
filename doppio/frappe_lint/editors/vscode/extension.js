@@ -379,6 +379,80 @@ async function scaffoldConfig(uri, kind) {
   vscode.window.showInformationMessage("frappe-lint: added '" + key.trim() + "'. Set the roles that may call it (see the TODO).");
 }
 
+// ---- quick fixes that need an answer ---------------------------------------------------------
+//
+// The lightbulb offers e.g. "Add limit_page_length..." and "Log the error to the Error Log instead of
+// swallowing it...". Those carry no edit yet: this command asks the language server what to ask
+// (frappe-lint.fixPrompt), shows an input box (or a multi-select for "which fields instead of *"),
+// sends the answer back (frappe-lint.fixEdit -- the server validates it and builds the edit) and applies
+// the edit as one undo step. A refused answer re-opens the box with the reason; nothing is applied
+// until the server accepts it.
+
+function localCheck(prompt, v) {
+  v = (v || "").trim();
+  if (prompt.kind === "int") {
+    if (!/^-?\d+$/.test(v)) return "Enter a whole number";
+    const n = parseInt(v, 10);
+    if (prompt.min !== undefined && n < prompt.min) return "Must be at least " + prompt.min;
+    if (prompt.max !== undefined && n > prompt.max) return "Must be at most " + prompt.max;
+    return null;
+  }
+  if (!v) return "This can't be empty";
+  if (prompt.max_length && v.length > prompt.max_length) return "Keep it under " + prompt.max_length + " characters (" + v.length + ")";
+  return null;
+}
+
+async function applyFix(uri, ref, fixId) {
+  if (!client) return;
+  let prompt;
+  try {
+    prompt = await vscode.commands.executeCommand("frappe-lint.fixPrompt", uri, ref, fixId);
+  } catch (e) {
+    vscode.window.showErrorMessage("frappe-lint: the language server isn't answering: " + e);
+    return;
+  }
+  if (!prompt) {
+    vscode.window.showWarningMessage("frappe-lint: that fix is no longer available (the code changed). Save the file and try again.");
+    return;
+  }
+  let value = prompt.value || "";
+  let problem = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let answer;
+    if (prompt.kind === "pick" && prompt.options && prompt.options.length) {
+      const picks = await vscode.window.showQuickPick(
+        prompt.options.map((o) => ({ label: o.label, description: o.description })),
+        { canPickMany: true, matchOnDescription: true, title: prompt.title,
+          placeHolder: problem || "Type to filter, Space ticks a field, Enter applies" });
+      if (!picks || picks.length === 0) return;
+      answer = picks.map((p) => p.label);
+    } else {
+      answer = await vscode.window.showInputBox({
+        title: prompt.title, prompt: problem ? problem + " -- " + prompt.prompt : prompt.prompt, value,
+        validateInput: (v) => localCheck(prompt, v),
+      });
+      if (answer === undefined) return;
+      value = answer;
+    }
+    const res = await vscode.commands.executeCommand("frappe-lint.fixEdit", uri, ref, fixId, answer);
+    if (!res || res.error) {
+      problem = (res && res.error) || "couldn't build the edit";
+      if (prompt.kind === "pick") { vscode.window.showWarningMessage("frappe-lint: " + problem); return; }
+      continue;                                   // let them correct it
+    }
+    const we = new vscode.WorkspaceEdit();
+    const target = vscode.Uri.parse(uri);
+    for (const e of res.edits) {
+      we.replace(target, new vscode.Range(new vscode.Position(e.start[0], e.start[1]),
+                                          new vscode.Position(e.end[0], e.end[1])), e.new_text);
+    }
+    await vscode.workspace.applyEdit(we);
+    vscode.window.setStatusBarMessage("frappe-lint: fix applied", 3000);
+    return;
+  }
+  vscode.window.showWarningMessage("frappe-lint: " + problem);
+}
+
 let explainChannel;
 async function explainHere() {
   const editor = vscode.window.activeTextEditor;
@@ -440,6 +514,7 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.quickPickFields", needServer(quickPickFields)));
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.explainHere", needServer(explainHere)));
   context.subscriptions.push(vscode.commands.registerCommand("frappeLint.scaffoldConfig", needServer(scaffoldConfig)));
+  context.subscriptions.push(vscode.commands.registerCommand("frappeLint.applyFix", needServer(applyFix)));
 
   const resolved = resolveConfig();
   if (!resolved) {

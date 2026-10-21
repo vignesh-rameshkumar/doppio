@@ -77,6 +77,7 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from pygls.uris import to_fs_path
 
+from doppio.frappe_lint import code_fixes as _code_fixes
 from doppio.frappe_lint import completion as _completion
 from doppio.frappe_lint import fixes as _fixes
 from doppio.frappe_lint import scaffold as _scaffold
@@ -263,17 +264,24 @@ def _to_lsp_diagnostics(diags, source: str) -> list[types.Diagnostic]:
          better when position info is available (which is most rules)."""
     lines = source.splitlines()
     out = []
+
+    def u16(line1: int, byte_col: int) -> int:
+        # ast columns are UTF-8 byte offsets; LSP positions are UTF-16 code units. They only differ on a
+        # line with non-ASCII text in front of the node -- which the squiggle must still land correctly on.
+        return _code_fixes.utf16_col(lines[line1 - 1] if 0 < line1 <= len(lines) else "", byte_col)
+
     for d in diags:
         line0 = max(0, d.line - 1)
-        line_text_len = len(lines[line0]) if line0 < len(lines) else 0
+        line_text_len = u16(d.line, 10 ** 9) if line0 < len(lines) else 0
 
         if d.col is not None and d.end_line is not None and d.end_col is not None:
-            start_char, end_line0, end_char = d.col, max(0, d.end_line - 1), d.end_col
+            start_char, end_line0, end_char = u16(d.line, d.col), max(0, d.end_line - 1), u16(d.end_line, d.end_col)
         elif d.col is not None:
-            start_char, end_line0, end_char = d.col, line0, line_text_len
+            start_char, end_line0, end_char = u16(d.line, d.col), line0, line_text_len
         else:
             start_char, end_line0, end_char = 0, line0, line_text_len
 
+        data = {k: v for k, v in (("fix", d.fix), ("detail", d.detail)) if v}
         out.append(types.Diagnostic(
             range=types.Range(
                 start=types.Position(line=line0, character=start_char),
@@ -283,7 +291,7 @@ def _to_lsp_diagnostics(diags, source: str) -> list[types.Diagnostic]:
             severity=_SEVERITY_MAP.get(d.severity, types.DiagnosticSeverity.Warning),
             source="frappe-lint",
             code=d.rule_id,
-            data={"fix": d.fix} if d.fix else None,
+            data=data or None,
         ))
     return out
 
@@ -395,6 +403,10 @@ _roles_cache: list | None = None
 # therefore reports its version at initialize, and lenses are only offered to a client new enough to
 # own their commands. Bump this when a lens / command is added that an older extension doesn't have.
 MIN_CLIENT_VERSION_FOR_LENSES = (0, 3, 1)   # 0.3.0 had the commands but did not report its version
+# Quick fixes that ask a question (limit, timeout, Error Log message, fields, suppression reason) run
+# through frappeLint.applyFix in the extension. A client without it is only offered the fixes that need
+# no answer, rather than buttons that fail with "command not found".
+MIN_CLIENT_VERSION_FOR_INPUT_FIXES = (0, 6, 0)
 _client_version: tuple | None = None
 
 
@@ -545,41 +557,123 @@ def _as_action(uri: str, source: str, fx, context_diags) -> types.CodeAction:
         is_preferred=fx.preferred or None, edit=types.WorkspaceEdit(changes={uri: edits}))
 
 
+def _finding_ref(source_lines: list[str], d) -> dict:
+    """What the client hands back to identify a finding: the rule, where its diagnostic was published
+    (LSP positions) and the extras the rule attached. Re-resolved against the current text each time."""
+    data = d.data if isinstance(d.data, dict) else {}
+    return {"rule": d.code,
+            "start": [d.range.start.line, d.range.start.character],
+            "end": [d.range.end.line, d.range.end.character],
+            "fix": data.get("fix"), "detail": data.get("detail")}
+
+
+def _resolve_ref(source: str, ref: dict) -> dict:
+    """LSP positions -> the (line, byte column, end) that code_fixes locates nodes by."""
+    lines = source.splitlines()
+
+    def at(pos):
+        line0, ch = pos
+        text = lines[line0] if 0 <= line0 < len(lines) else ""
+        return line0 + 1, _code_fixes.byte_col(text, ch)
+
+    line, col = at(ref["start"])
+    end = at(ref["end"])
+    return {"rule_id": ref["rule"], "line": line, "col": col, "end": end,
+            "fix": ref.get("fix"), "detail": ref.get("detail")}
+
+
+def _code_fix_actions(ls, uri: str, source: str, diags, schema) -> list:
+    allow_input = _client_version is not None and _client_version >= MIN_CLIENT_VERSION_FOR_INPUT_FIXES
+    lines = source.splitlines()
+    actions = []
+    for d in diags:
+        if d.source != "frappe-lint" or not isinstance(d.code, str) or not d.code.startswith("FRP-"):
+            continue
+        ref = _finding_ref(lines, d)
+        r = _resolve_ref(source, ref)
+        for spec in _code_fixes.fixes_for_finding(source, r["rule_id"], r["line"], r["col"], r["end"],
+                                                  fix=r["fix"], detail=r["detail"], schema=schema,
+                                                  allow_input=allow_input):
+            if spec.edits is not None:
+                edits = [types.TextEdit(
+                    range=types.Range(start=types.Position(line=e["start"][0], character=e["start"][1]),
+                                      end=types.Position(line=e["end"][0], character=e["end"][1])),
+                    new_text=e["new_text"]) for e in _code_fixes.to_lsp_edits(source, spec.edits)]
+                actions.append(types.CodeAction(
+                    title=spec.title, kind=types.CodeActionKind.QuickFix, diagnostics=[d],
+                    is_preferred=spec.preferred or None, edit=types.WorkspaceEdit(changes={uri: edits})))
+            else:
+                actions.append(types.CodeAction(
+                    title=spec.title, kind=types.CodeActionKind.QuickFix, diagnostics=[d],
+                    is_preferred=spec.preferred or None,
+                    command=types.Command(title=spec.title, command="frappeLint.applyFix",
+                                          arguments=[uri, ref, spec.fix_id])))
+    return actions
+
+
 @server.feature(types.TEXT_DOCUMENT_CODE_ACTION,
                 types.CodeActionOptions(code_action_kinds=[types.CodeActionKind.QuickFix]))
 def code_action(ls: LanguageServer, params: types.CodeActionParams):
-    """One-click fixes for config findings: did-you-mean, rename/convert/remove Factory keywords,
+    """One-click fixes. For API Engine configs: did-you-mean, rename/convert/remove Factory keywords,
     True/False and number literals, wrap a lone string in a list, add a missing key, move a misplaced
-    key up, add the join key to `fields`, drop a Table field, drop a duplicate. Only offered when the
-    right answer is mechanical -- see fixes.py."""
+    key up, add the join key to `fields`, drop a Table field, drop a duplicate (fixes.py). For the code
+    rules: add `methods=`, `limit_page_length=`, `timeout=`, log a swallowed error, replace `*` with
+    chosen fields, ... and "Suppress with a reason" on any of them (code_fixes.py). Only offered when the
+    right answer is mechanical or the user supplies it."""
     wanted = params.context.only
     if wanted and not any(str(k).startswith("quickfix") for k in wanted):
         return []
     uri = params.text_document.uri
     source = ls.workspace.get_text_document(uri).source
-    if "_CONFIGS" not in source:
-        return []
+    diags = list(params.context.diagnostics or [])
+    actions = []
     try:
         schema = _get_schema(ls, to_fs_path(uri) or uri)
-        r = params.range
-        found = _fixes.fixes_in_range(source, (r.start.line, r.start.character), (r.end.line, r.end.character), schema)
-        diags = list(params.context.diagnostics or [])
-        for d in diags:                       # CFG001-003: the did-you-mean rides on the diagnostic
-            data = d.data if isinstance(d.data, dict) else {}
-            found += _fixes.fixes_for_diagnostic(
-                source, (d.range.start.line, d.range.start.character), (d.range.end.line, d.range.end.character),
-                d.code, data.get("fix"))
+        if "_CONFIGS" in source:
+            r = params.range
+            found = _fixes.fixes_in_range(source, (r.start.line, r.start.character), (r.end.line, r.end.character), schema)
+            for d in diags:                       # CFG001-003: the did-you-mean rides on the diagnostic
+                data = d.data if isinstance(d.data, dict) else {}
+                found += _fixes.fixes_for_diagnostic(
+                    source, (d.range.start.line, d.range.start.character), (d.range.end.line, d.range.end.character),
+                    d.code, data.get("fix"))
+            seen = set()
+            for fx in found:
+                k = (fx.title, tuple(fx.edits))
+                if k not in seen:
+                    seen.add(k)
+                    actions.append(_as_action(uri, source, fx, diags))
+        actions += _code_fix_actions(ls, uri, source, diags, schema)
     except Exception as exc:
         ls.window_log_message(types.LogMessageParams(
             type=types.MessageType.Error, message=f"frappe-lint: quick fix failed: {exc!r}"))
         return []
-    seen, actions = set(), []
-    for fx in found:
-        k = (fx.title, tuple(fx.edits))
-        if k not in seen:
-            seen.add(k)
-            actions.append(_as_action(uri, source, fx, diags))
     return actions
+
+
+@server.command("frappe-lint.fixPrompt")
+def fix_prompt(ls: LanguageServer, *args):
+    """What to ask for a fix that needs an answer -> {kind, title, prompt, value, ...} or null."""
+    uri, ref, fix_id = _args(args)[:3]
+    source = ls.workspace.get_text_document(uri).source
+    r = _resolve_ref(source, ref)
+    return _code_fixes.prompt_for(source, r["rule_id"], fix_id, r["line"], r["col"], r["end"],
+                                  fix=r["fix"], detail=r["detail"], schema=_get_schema(ls, to_fs_path(uri) or uri))
+
+
+@server.command("frappe-lint.fixEdit")
+def fix_edit(ls: LanguageServer, *args):
+    """The edits for that fix once the user answered -> {edits: [{start, end, new_text}]} or {error: why}."""
+    uri, ref, fix_id, answer = _args(args)[:4]
+    source = ls.workspace.get_text_document(uri).source
+    r = _resolve_ref(source, ref)
+    try:
+        edits = _code_fixes.resolve_input_fix(
+            source, r["rule_id"], fix_id, r["line"], r["col"], r["end"], answer, fix=r["fix"], detail=r["detail"],
+            schema=_get_schema(ls, to_fs_path(uri) or uri))
+    except (_code_fixes.FixInputError, LookupError) as exc:
+        return {"error": str(exc)}
+    return {"edits": _code_fixes.to_lsp_edits(source, edits)}
 
 
 # ---- scaffold: "New config from DocType..."

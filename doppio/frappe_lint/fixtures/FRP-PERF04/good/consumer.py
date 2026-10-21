@@ -32,3 +32,8 @@ def loops(ids):
 def direct_query_is_perf01s_job(ids):
     for i in ids:
         frappe.db.get_value("AGK_Employee", i, "idx")   # a direct query; PERF04 must stay silent
+
+
+def comprehensions(ids):
+    first_iterable_runs_once = [x for x in local_querier(0)]   # first `for ... in` is evaluated once
+    return first_iterable_runs_once, [pure(i) for i in ids], [cached_by_decorator(i) for i in ids]

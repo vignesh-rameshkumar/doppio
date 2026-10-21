@@ -156,3 +156,166 @@ class SqlInjectionRisk(FrappeRule):
                            f"the value as a bound parameter instead")
                     self.findings.append(self.ctx.diag(node, msg, self.rule_id, self.default_severity))
         return self.findings
+
+
+# --------------------------------------------------------------------------
+# FRP-SEC004: credentials written into the source
+# --------------------------------------------------------------------------
+import re  # noqa: E402  (kept next to the rule that uses it)
+
+# A name "says" it holds a credential when one of its WORDS is one of these (or an adjacent
+# pair is `api key` / `private key` / ...). Matching words, not substrings, is what keeps
+# `author` (contains "auth") and `tokenizer` from firing.
+_SECRET_WORDS = {"password", "passwd", "pwd", "passphrase", "secret", "token", "apikey",
+                 "credential", "credentials"}
+_SECRET_PAIRS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"),
+                 ("auth", "key"), ("auth", "token"), ("client", "secret"), ("signing", "key"),
+                 ("encryption", "key")}
+# ... unless the LAST word says the value is about the credential rather than being one:
+# `password_field = "password"`, `token_type = "Bearer"`, `api_key_header = "X-Api-Key"`.
+_NOT_A_VALUE_WORDS = {"field", "label", "type", "name", "doctype", "url", "uri", "path", "header",
+                      "prefix", "suffix", "length", "expiry", "ttl", "endpoint", "fieldname",
+                      "column", "key_name", "regex", "pattern", "message", "msg", "placeholder"}
+# Whatever the variable is called, a string that LOOKS like one of these is a credential.
+_KNOWN_SECRET_SHAPES = re.compile(
+    r"^(?:ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+    r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_\-]{30,}"
+    r"|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)")
+_PLACEHOLDER = re.compile(r"(your[_-]|<|>|\{|\}|%|\$|xxx|changeme|change_me|example|placeholder|dummy|"
+                          r"todo|redacted|\*\*\*|^\.\.\.$)", re.I)
+_AUTH_HEADER_VALUE = re.compile(r"^(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=\-]{8,}$")
+_SPLIT_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _words(name: str) -> list[str]:
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _SPLIT_CAMEL.sub("_", name)) if w]
+
+
+def name_says_secret(name: str | None) -> bool:
+    if not name or any(ch.isspace() for ch in name):    # a dict key with spaces is a DocType / label, not a variable
+        return False
+    words = _words(name)
+    if not words or words[-1] in _NOT_A_VALUE_WORDS:
+        return False
+    if any(w in _SECRET_WORDS for w in words):
+        return True
+    return any(pair in _SECRET_PAIRS for pair in zip(words, words[1:]))
+
+
+def _looks_like_a_secret_value(value: str) -> bool:
+    """Is this string plausibly the credential itself, rather than a field name, a message, a URL
+    or a placeholder? Biased toward silence: every clause below exists because a real line in the
+    reference bench (`password_field = "password"`, `token = "reset_password_key"`, a login URL
+    with `?token=`) would otherwise be a false alarm."""
+    v = value.strip()
+    if len(v) < 6 or any(ch.isspace() for ch in v) or "://" in v or _PLACEHOLDER.search(v):
+        return False
+    # a real credential has digits or symbols (or is long and mixed-case): that alone rules out
+    # `reset_password_key` and `x-api-key`, which are names, not secrets
+    return bool(re.search(r"\d", v) or re.search(r"[^A-Za-z0-9_.\-]", v)
+                or (len(v) >= 16 and re.search(r"[a-z]", v) and re.search(r"[A-Z]", v)))
+
+
+def _is_test_path(path: str) -> bool:
+    p = path.replace("\\", "/")
+    base = p.rsplit("/", 1)[-1]
+    return base.startswith("test_") or base.endswith("_test.py") or "/tests/" in p
+
+
+def _literal_in(value: ast.AST) -> ast.Constant | None:
+    """The string literal that would end up as the credential: the value itself, or the literal
+    fallback in `conf.get("k") or "LITERAL"` / `os.environ.get("K", "LITERAL")`."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value
+    if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+        last = value.values[-1]
+        if isinstance(last, ast.Constant) and isinstance(last.value, str):
+            return last
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
+            and value.func.attr in ("get", "getenv") and len(value.args) == 2 \
+            and isinstance(value.args[1], ast.Constant) and isinstance(value.args[1].value, str):
+        return value.args[1]
+    return None
+
+
+@rule(id="FRP-SEC004", severity="error")
+class HardcodedSecret(FrappeRule):
+    """A password, token, API key or secret written into the source as a string literal.
+
+    Source code is copied everywhere -- git history, CI logs, a laptop, a screenshot -- and a
+    credential in it can't be rotated without a deploy. Credentials belong in
+    `site_config.json` (read with `frappe.conf.get("name")`), a Password field on a Settings
+    DocType (`get_password`), or the environment.
+
+    Two ways to be flagged, both reported on the string literal itself:
+      1. The NAME says it is a credential -- an assignment target, keyword argument, dict key or
+         parameter default whose words include password / secret / token / api key / private key
+         ... -- and the value looks like one (no spaces, not a URL, not a placeholder, and at
+         least a digit or a symbol, so a plain field name never counts).
+         A literal fallback counts too: `frappe.conf.get("k") or "hunter2"`.
+      2. Whatever the name, the string has the shape of a well-known credential (a GitHub or AWS
+         key, a Slack token, a PEM private key, `Bearer <token>`).
+
+    Not checked: test files (`test_*.py`, `/tests/`), positional arguments
+    (`login(user, "pw")`), and values built at runtime."""
+
+    def run(self):
+        if _is_test_path(self.ctx.path):
+            return []
+        seen: set[int] = set()
+
+        def report(literal: ast.Constant, what: str):
+            if id(literal) in seen:
+                return
+            seen.add(id(literal))
+            self.findings.append(self.ctx.diag(
+                literal,
+                f"{what} is a credential written into the source -- move it to site_config.json "
+                f"(`frappe.conf.get(\"...\")`), a Password field, or the environment, and rotate it "
+                f"(it is already in git history)",
+                self.rule_id, self.default_severity))
+
+        def by_name(name: str | None, value: ast.AST):
+            if not name_says_secret(name):
+                return
+            lit = _literal_in(value)
+            if lit is not None and _looks_like_a_secret_value(lit.value):
+                report(lit, f"'{name}'")
+
+        for node in ast.walk(self.ctx.tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    by_name(_target_name(target), node.value)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                by_name(_target_name(node.target), node.value)
+            elif isinstance(node, ast.keyword):
+                by_name(node.arg, node.value)
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        by_name(key.value, value)
+                        if key.value.lower() == "authorization" and isinstance(value, ast.Constant) \
+                                and isinstance(value.value, str) and _AUTH_HEADER_VALUE.match(value.value):
+                            report(value, "'Authorization'")
+            elif isinstance(node, ast.arguments):
+                defaults = node.defaults
+                for arg, default in zip(node.args[len(node.args) - len(defaults):], defaults):
+                    by_name(arg.arg, default)
+                for arg, default in zip(node.kwonlyargs, node.kw_defaults):
+                    if default is not None:
+                        by_name(arg.arg, default)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                    and _KNOWN_SECRET_SHAPES.match(node.value):
+                report(node, "this string")
+        return self.findings
+
+
+def _target_name(target: ast.AST) -> str | None:
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) \
+            and isinstance(target.slice.value, str):
+        return target.slice.value
+    return None

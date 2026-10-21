@@ -49,7 +49,8 @@ class UnknownDocType(FrappeRule):
         msg = f"'{doctype}' does not match any installed DocType"
         if suggestion:
             msg += f" (did you mean '{suggestion}'?)"
-        return ctx.diag(node, msg, self.rule_id, self.default_severity, fix=suggestion)
+        return ctx.diag(node, msg, self.rule_id, self.default_severity, fix=suggestion,
+                         detail={"unknown": doctype})
 
 
 @rule(id="FRP-SCH002", severity="error", needs=["schema"])
@@ -74,7 +75,8 @@ class UnknownField(FrappeRule):
                 msg = f"{doctype} has no field '{base}'"
                 if suggestion:
                     msg += f" (did you mean '{suggestion}'?)"
-                out.append(ctx.diag(node, msg, self.rule_id, self.default_severity, fix=suggestion))
+                out.append(ctx.diag(node, msg, self.rule_id, self.default_severity, fix=suggestion,
+                                    detail={"unknown": base}))
         return out
 
 
@@ -127,7 +129,8 @@ class UnknownFilterOrOrderByField(FrappeRule):
                         msg = f"{doctype} has no field '{fieldname}' (in filters=...)"
                         if suggestion:
                             msg += f" (did you mean '{suggestion}'?)"
-                        out.append(ctx.diag(anchor, msg, self.rule_id, self.default_severity, fix=suggestion))
+                        out.append(ctx.diag(anchor, msg, self.rule_id, self.default_severity, fix=suggestion,
+                                            detail={"unknown": fieldname}))
             elif kw.arg == "order_by" and isinstance(kw.value, ast.Constant) \
                     and isinstance(kw.value.value, str):
                 for token in kw.value.value.split(","):
@@ -139,7 +142,8 @@ class UnknownFilterOrOrderByField(FrappeRule):
                         msg = f"{doctype} has no field '{fieldname}' (in order_by=...)"
                         if suggestion:
                             msg += f" (did you mean '{suggestion}'?)"
-                        out.append(ctx.diag(kw.value, msg, self.rule_id, self.default_severity, fix=suggestion))
+                        out.append(ctx.diag(kw.value, msg, self.rule_id, self.default_severity, fix=suggestion,
+                                            detail={"unknown": fieldname}))
         return out
 
 

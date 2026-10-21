@@ -8,7 +8,7 @@ const Module = require("module"); const path = require("path");
 const EXT = __dirname;
 let lastClientOptions = null;
 const calls = { exec: [], edits: [], info: [], status: [], quickpick: [], triggers: 0, inputbox: [], selection: null, shown: 0 };
-let pickScript = null;
+let pickScript = null; let inputScript = null; let fixPromptAnswer = null; let fixEditScript = null;
 const docListeners = []; const selListeners = []; const registered = {};
 const listener = (e) => docListeners.forEach((f) => f(e));
 const providers = {}; const globalStore = {}; let panelAnswer = null;
@@ -24,7 +24,7 @@ const vscode = {
   workspace: { openTextDocument: async (u) => ({ uri: u }), getConfiguration: () => ({ get: () => "" }), workspaceFolders: [{ uri: { fsPath: __dirname } }],
     onDidChangeTextDocument: (fn) => { docListeners.push(fn); return { dispose() {} }; },
     applyEdit: async (we) => { calls.edits.push(we.e); return true; } },
-    extensions: { getExtension: () => ({ packageJSON: { version: "0.5.0" } }) },
+    extensions: { getExtension: () => ({ packageJSON: { version: "0.6.0" } }) },
   window: { get activeTextEditor() { return activeEditor; },
     registerWebviewViewProvider: (id, provider, opts) => { providers[id] = { provider, opts }; return { dispose() {} }; },
     onDidChangeTextEditorSelection: (fn) => { selListeners.push(fn); return { dispose() {} }; }, onDidChangeActiveTextEditor: () => ({ dispose() {} }), showWarningMessage: (m) => calls.info.push("WARN " + m), showErrorMessage: (m) => calls.info.push("ERR " + m),
@@ -32,7 +32,7 @@ const vscode = {
     showQuickPick: async (items, opts) => { calls.quickpick.push({ items, opts });
       if (pickScript) return pickScript(items, opts);
       return items.filter((i) => ["employee_name", "date"].includes(i.label)); },
-    showInputBox: async (opts) => { calls.inputbox.push(opts); return "efforts_log_list"; },
+    showInputBox: async (opts) => { calls.inputbox.push(opts); return inputScript ? inputScript(opts) : "efforts_log_list"; },
     showTextDocument: async (d) => { calls.shown++; const ed = { document: d, selection: null, revealRange() {} };
       Object.defineProperty(ed, "selection", { set(v) { calls.selection = v; }, get() { return calls.selection; } }); return ed; },
     createOutputChannel: () => ({ clear() {}, appendLine() {}, show() {} }) },
@@ -45,6 +45,8 @@ const vscode = {
       if (cmd === "frappe-lint.fieldCandidates") return [{ label: "employee_name", detail: "Read Only" }, { label: "date", detail: "Date" }, { label: "crew", detail: "Read Only" }];
       if (cmd === "frappe-lint.fieldEdit") return { start: [0, 40], end: [0, 40], new_text: ', "employee_name", "date"' };
       if (cmd === "frappe-lint.explain") return ["line one"];
+      if (cmd === "frappe-lint.fixPrompt") return fixPromptAnswer;
+      if (cmd === "frappe-lint.fixEdit") return fixEditScript(...args);
       if (cmd === "frappe-lint.listDoctypes") return [{ name: "Efforts Log", app: "core", child: false, fields: 8 }, { name: "Effort Entries", app: "core", child: true, fields: 7 }];
       if (cmd === "frappe-lint.scaffoldInfo") return { suggested_key: "efforts_log_list", taken_here: ["already_here"], taken_in_bench: ["elsewhere"],
         fields: [{ name: "name", detail: "ID", picked: true }, { name: "date", detail: "Date", picked: true }, { name: "crew", detail: "Data", picked: false }] };
@@ -63,7 +65,7 @@ let fails = 0; const check = (name, ok, extra = "") => { console.log(`[${ok ? "o
   ext.activate(ctx);
   check("commands registered", !!registered["frappeLint.pickFields"] && !!registered["frappeLint.explainHere"] && !!listener);
   check("the client reports its own version to the server (so a stale one is detected)",
-        lastClientOptions && lastClientOptions.initializationOptions && lastClientOptions.initializationOptions.clientVersion === "0.5.0",
+        lastClientOptions && lastClientOptions.initializationOptions && lastClientOptions.initializationOptions.clientVersion === "0.6.0",
         JSON.stringify(lastClientOptions && lastClientOptions.initializationOptions));
 
   // picker, invoked from the code lens (args supplied)
@@ -206,6 +208,55 @@ let fails = 0; const check = (name, ok, extra = "") => { console.log(`[${ok ? "o
   await registered["frappeLint.scaffoldConfig"]("file:///x/t.py", "get");
   check("ticking nothing inserts nothing", calls.edits.length === 0);
 
+  // ---- quick fixes that ask a question (frappeLint.applyFix)
+  const REF = { rule: "FRP-PERF02", start: [4, 11], end: [4, 41], fix: null, detail: null };
+  const reset = () => { calls.exec.length = 0; calls.edits.length = 0; calls.inputbox.length = 0; calls.quickpick.length = 0; calls.info.length = 0; calls.status.length = 0; };
+  check("applyFix is a registered command", typeof registered["frappeLint.applyFix"] === "function");
+
+  reset();
+  fixPromptAnswer = { kind: "int", title: "Add limit_page_length", prompt: "Most rows?", value: "100", min: 0, max: 1000000 };
+  inputScript = async () => "25";
+  fixEditScript = () => ({ edits: [{ start: [4, 40], end: [4, 40], new_text: ", limit_page_length=25" }] });
+  await registered["frappeLint.applyFix"]("file:///x/t.py", REF, "add_limit");
+  const askedFix = calls.exec.find((c) => c[0] === "frappe-lint.fixPrompt");
+  const sentFix = calls.exec.find((c) => c[0] === "frappe-lint.fixEdit");
+  check("the server is asked what to ask, with the finding it was offered for", askedFix && askedFix[1] === "file:///x/t.py" && askedFix[2].rule === "FRP-PERF02" && askedFix[3] === "add_limit");
+  check("the input box shows the server's prompt and default", calls.inputbox.length === 1 && calls.inputbox[0].value === "100" && /Most rows/.test(calls.inputbox[0].prompt) && calls.inputbox[0].title === "Add limit_page_length");
+  const v = calls.inputbox[0].validateInput;
+  check("whole-number answers are checked as you type", v("abc") === "Enter a whole number" && /at least 0/.test(v("-3")) && /at most/.test(v("99999999")) && v("25") === null);
+  check("the answer goes back to the server with the same finding", sentFix && sentFix[4] === "25" && sentFix[3] === "add_limit" && sentFix[2].start[0] === 4);
+  check("the server's edit is applied once", calls.edits.length === 1 && calls.edits[0].p.line === 4 && calls.edits[0].p.character === 40 && calls.edits[0].t === ", limit_page_length=25");
+
+  reset();                                                                      // the server refuses an answer: ask again, show why
+  let attempts = 0; const seenPrompts = [];
+  fixPromptAnswer = { kind: "text", title: "Log the swallowed error", prompt: "Message?", value: "f: error ignored", max_length: 140 };
+  inputScript = async (o) => { seenPrompts.push(o.prompt); return attempts++ === 0 ? "bad" : "good message"; };
+  fixEditScript = (u, r, f, answer) => (answer === "bad" ? { error: "Keep it under 140 characters" } : { edits: [{ start: [6, 8], end: [6, 12], new_text: "frappe.log_error()" }] });
+  await registered["frappeLint.applyFix"]("file:///x/t.py", REF, "log_error");
+  check("a refused answer re-opens the box with the reason, then applies the corrected one",
+        seenPrompts.length === 2 && /Keep it under 140/.test(seenPrompts[1]) && calls.edits.length === 1 && calls.edits[0].t === "frappe.log_error()", JSON.stringify(seenPrompts));
+  check("text answers can't be empty or too long", (() => { const t = calls.inputbox[0].validateInput; return t("  ") === "This can't be empty" && /under 140/.test(t("x".repeat(141))) && t("ok") === null; })());
+
+  reset();                                                                      // cancel = nothing happens
+  fixPromptAnswer = { kind: "int", title: "t", prompt: "p", value: "1", min: 1, max: 5 };
+  inputScript = async () => undefined;
+  await registered["frappeLint.applyFix"]("file:///x/t.py", REF, "add_timeout");
+  check("pressing Escape sends nothing and edits nothing", !calls.exec.some((c) => c[0] === "frappe-lint.fixEdit") && calls.edits.length === 0);
+
+  reset();                                                                      // finding gone (file changed)
+  fixPromptAnswer = null;
+  await registered["frappeLint.applyFix"]("file:///x/t.py", REF, "add_timeout");
+  check("a fix that is no longer valid says so instead of asking", calls.inputbox.length === 0 && calls.info.some((m) => /no longer available/.test(m)));
+
+  reset();                                                                      // pick fields
+  fixPromptAnswer = { kind: "pick", title: "Fields to select instead of '*'", prompt: "Fields", value: "", options: [{ label: "name", description: "Data" }, { label: "status", description: "Select" }] };
+  pickScript = async (items, opts) => items.filter((i) => i.label === "status");
+  fixEditScript = (u, r, f, answer) => ({ edits: [{ start: [4, 30], end: [4, 33], new_text: JSON.stringify(answer) }] });
+  await registered["frappeLint.applyFix"]("file:///x/t.py", { ...REF, rule: "FRP-PERF05" }, "pick_fields");
+  check("'which fields' is a multi-select of the DocType's columns", calls.quickpick.length === 1 && calls.quickpick[0].opts.canPickMany === true && calls.quickpick[0].items.length === 2 && calls.inputbox.length === 0);
+  check("the ticked field names go to the server as a list", calls.edits.length === 1 && calls.edits[0].t === '["status"]');
+  inputScript = null; pickScript = null;
+
   // ---- no bench / server could not start: commands must still exist and explain, never "not found"
   delete require.cache[require.resolve(path.join(EXT, "extension.js"))];
   Object.keys(registered).forEach((k) => delete registered[k]);
@@ -213,7 +264,7 @@ let fails = 0; const check = (name, ok, extra = "") => { console.log(`[${ok ? "o
   activeEditor = null; calls.info.length = 0;
   require(path.join(EXT, "extension.js")).activate({ subscriptions: [] });
   check("with no bench found, the commands are STILL registered",
-        ["frappeLint.pickFields", "frappeLint.quickPickFields", "frappeLint.explainHere", "frappeLint.scaffoldConfig"].every((c) => typeof registered[c] === "function"));
+        ["frappeLint.pickFields", "frappeLint.quickPickFields", "frappeLint.explainHere", "frappeLint.scaffoldConfig", "frappeLint.applyFix"].every((c) => typeof registered[c] === "function"));
   await registered["frappeLint.pickFields"]("file:///x/t.py", 0, 0, "fields");
   check("...and say why instead of failing", calls.info.some((m) => /^WARN frappe-lint: the language server isn't running/.test(m)), JSON.stringify(calls.info.slice(-1)));
   process.exit(fails ? 1 : 0);

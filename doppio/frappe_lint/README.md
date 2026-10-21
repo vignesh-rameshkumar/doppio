@@ -276,6 +276,35 @@ in the bench, and requires: still valid Python, the finding is gone, no new find
 missing key", which knowingly leaves an empty value). That test is what found two real defects while this was
 built (stray whitespace after one-line deletes; a fuzzy "did you mean" that would have created a duplicate key).
 
+### Quick fixes for the code rules (`code_fixes.py`)
+
+Everything that isn't a `FRP-CFG*` rule. `codeAction` takes the frappe-lint diagnostics the client sends with the
+request, converts their LSP range back to the `ast` position (`byte_col`: LSP columns are UTF-16 code units, `ast`
+columns are UTF-8 bytes, and the two differ on any line with non-ASCII text before the node -- which also meant the
+squiggles themselves were off on such lines until `_to_lsp_diagnostics` started converting), re-parses the *current*
+buffer, finds the node again (`_locate`, per rule: `_ANCHORS`) and runs that rule's builder. Nothing is remembered from
+when the diagnostic was published, so a fix can't apply to text that has since moved.
+
+A builder returns `FixSpec`s: ready edits, or a `prompt` + `build(answer)` for a fix that needs one answer. A prompt
+fix reaches the editor as a `CodeAction` carrying a command (`frappeLint.applyFix`, in the extension) instead of an
+edit: the extension asks the server what to ask (`frappe-lint.fixPrompt`), shows an input box / multi-select,
+sends the answer (`frappe-lint.fixEdit`; the server validates it and builds the edit, and a refusal re-opens the box
+with the reason), and applies the result as one `WorkspaceEdit`. A client older than 0.6.0 (it reports its version in
+`initializationOptions`) is offered only the fixes without a prompt. Every finding also gets "Suppress with a reason…".
+
+Offered only when safe, and each exclusion is a test: no suppression comment when the line starts inside a multi-line
+string or follows a `\`; commit moves only when the commit is directly in the loop body; a DocType "did you mean" only when
+the suggestion has every field the call uses; `except: pass` is fixed *and* logged in one step because the plain
+`except Exception: pass` would just become FRP-ERR003.
+
+`selftest_code_fixes` has three layers: exact before/after text for the shapes people write (quote style, trailing
+commas, trailing comments, a docstring/`__future__` header, non-ASCII before the node), every fix applied to every rule
+fixture, and a sample of every fix kind applied to real code in the bench -- each result must parse, lose its finding
+and gain none. It found four defects in the new fixes while being written (a trailing comment glued to the new
+comma, a fix that traded one finding for another, a multi-`*` field list only half-fixed, a wrong-DocType
+suggestion), plus two older ones: the same trailing-comment bug in `fixes.append_items`, and the UTF-16 squiggle
+offset above.
+
 ### Scaffold (`scaffold.py`)
 
 "New config from DocType…": the server computes defaults from what the DocType declares (list-view fields,
