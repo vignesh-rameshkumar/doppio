@@ -29,6 +29,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -141,7 +142,37 @@ def build_vsix(ext_dir: str, out_path: str) -> int:
 
 
 def _tail(text: str, lines: int = 3) -> str:
-    return "\n".join((text or "").strip().splitlines()[-lines:])
+    """The part of a failed `code` run worth showing. VS Code's CLI prints a stack trace after the
+    one line that says WHY ("Unable to install ... not compatible with VS Code '1.9x'"), so prefer
+    the lines that read like a reason and only fall back to the last few lines."""
+    all_lines = (text or "").strip().splitlines()
+    why = [ln.strip() for ln in all_lines
+           if re.search(r"unable to|not compatible|incompatible|requires|failed installing|error:|ENOENT|EACCES|EPERM|"
+                        r"not found|corrupt|signature", ln, re.I) and not ln.strip().startswith("at ")]
+    return "\n".join(why[:4] if why else all_lines[-lines:])
+
+
+def _parse_version(text: str) -> tuple | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _required_vscode(ext_dir: str) -> tuple | None:
+    """The minimum VS Code the extension's package.json asks for (engines.vscode, '^1.142.0')."""
+    try:
+        with open(os.path.join(ext_dir, "package.json"), encoding="utf-8") as fh:
+            return _parse_version(json.load(fh).get("engines", {}).get("vscode", ""))
+    except (OSError, ValueError):
+        return None
+
+
+def installed_vscode_version(code_bin: str) -> tuple | None:
+    """`code --version` -> (1, 142, 0), or None if it can't be read (then we just try the install)."""
+    try:
+        out = subprocess.run([code_bin, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _parse_version((out or "").splitlines()[0] if out else "")
 
 
 def install(echo=print) -> bool:
@@ -158,6 +189,16 @@ def install(echo=print) -> bool:
     if not npm_bin:
         echo("frappe-lint: no 'npm' found on PATH -- can't fetch the VS Code extension's "
              "dependency (needs Node.js). Skipping.")
+        return False
+
+    have, need = installed_vscode_version(code_bin), _required_vscode(_EXT_DIR)
+    if have and need and have < need:
+        fmt = lambda v: ".".join(map(str, v))
+        echo(f"frappe-lint: VS Code extension install skipped -- this machine has VS Code {fmt(have)} but the "
+             f"extension needs {fmt(need)} or newer (its Fields panel lives in the right-hand side bar, which "
+             f"older versions don't support). Update VS Code (Help -> Check for Updates, or "
+             f"'sudo apt update && sudo apt install --only-upgrade code'), then run 'bench lint-vscode-install' "
+             f"again. Not fatal; the linter itself is unaffected.")
         return False
 
     tmpdir = tempfile.mkdtemp(prefix="frappe_lint_vsix_")
@@ -182,7 +223,7 @@ def install(echo=print) -> bool:
     except subprocess.CalledProcessError as e:
         cmd = os.path.basename(str(e.cmd[0])) if e.cmd else "command"
         echo(f"frappe-lint: VS Code extension install skipped -- `{cmd}` failed "
-             f"(exit {e.returncode}): {_tail(e.stderr) or 'no output'}\n"
+             f"(exit {e.returncode}): {_tail((e.stderr or '') + chr(10) + (e.stdout or '')) or 'no output'}\n"
              f"Not fatal; the linter itself is unaffected. Run 'bench lint-vscode-install' to retry.")
         return False
     except Exception as e:

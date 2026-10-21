@@ -88,7 +88,8 @@ def _check_install_flow(failures: list, workdir: str) -> None:
     # (install() deletes its temp dir afterwards, so copy it out now).
     # Absolute /bin/cp: PATH is deliberately restricted to this directory.
     _write(os.path.join(fakebin, "code"),
-           f'#!/bin/sh\necho "$@" > "{log}"\n/bin/cp "$2" "{captured}"\nexit 0\n')
+           f'#!/bin/sh\n[ "$1" = "--version" ] && {{ echo 1.142.0; exit 0; }}\n'
+           f'echo "$@" > "{log}"\n/bin/cp "$2" "{captured}"\nexit 0\n')
     _write(os.path.join(fakebin, "npm"), "#!/bin/sh\nexit 0\n")  # never needs to create anything
     for name in ("code", "npm"):
         p = os.path.join(fakebin, name)
@@ -116,12 +117,44 @@ def _check_install_flow(failures: list, workdir: str) -> None:
         failures.append("the file handed to `code --install-extension` is not a valid .vsix")
 
 
+def _run_install_with_fake_code(workdir: str, name: str, code_script: str) -> tuple:
+    fakebin = os.path.join(workdir, name)
+    os.makedirs(fakebin)
+    for fn, body in (("code", code_script), ("npm", "#!/bin/sh\nexit 0\n")):
+        _write(os.path.join(fakebin, fn), body)
+        os.chmod(os.path.join(fakebin, fn), 0o755)
+    messages: list[str] = []
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = fakebin
+    try:
+        ok = install(echo=messages.append)
+    finally:
+        os.environ["PATH"] = old_path
+    return ok, " ".join(messages)
+
+
+def _check_failure_reporting(failures: list, workdir: str) -> None:
+    """The problems another dev hits: a VS Code that is too old, and an install that fails with a stack trace."""
+    ok, msg = _run_install_with_fake_code(workdir, "oldcode",
+        '#!/bin/sh\n[ "$1" = "--version" ] && { echo 1.99.2; exit 0; }\necho INSTALL-WAS-RUN >&2\nexit 1\n')
+    if ok or "1.99.2" not in msg or "1.142.0" not in msg or "INSTALL-WAS-RUN" in msg or "newer" not in msg:
+        failures.append(f"an old VS Code must be refused up front, naming both versions and what to do: ok={ok} {msg!r}")
+    trace = ("Installing extensions...\\nUnable to install extension 'doppio.frappe-lint' as it is not compatible "
+             "with VS Code '1.100.0'.\\n    at async Module.r7 (file:///x/cliProcessMain.js:85:40973)\\n"
+             "    at async vn (file:///x/cli.js:29:15730)\\nFailed Installing Extensions: file:///tmp/x.vsix\\n")
+    ok, msg = _run_install_with_fake_code(workdir, "failcode",
+        f'#!/bin/sh\n[ "$1" = "--version" ] && {{ echo 1.142.0; exit 0; }}\nprintf "{trace}" >&2\nexit 1\n')
+    if ok or "not compatible with VS Code '1.100.0'" not in msg or "cliProcessMain" in msg:
+        failures.append(f"a failed install must show the reason line, not the stack trace: ok={ok} {msg!r}")
+
+
 def main() -> int:
     failures: list[str] = []
     workdir = tempfile.mkdtemp(prefix="frappe_lint_vsix_test_")
     try:
         _check_structure(failures, workdir)
         _check_install_flow(failures, workdir)
+        _check_failure_reporting(failures, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
