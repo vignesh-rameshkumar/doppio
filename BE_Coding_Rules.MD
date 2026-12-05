@@ -45,6 +45,7 @@ Follow these rules whenever writing or modifying Python code in a Frappe app.
     "pagination": {
       "page": 1,
       "limit": 20,
+      "total": 95,
       "pages": 5
     }
   }
